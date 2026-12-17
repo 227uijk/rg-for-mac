@@ -15,16 +15,16 @@ static LIST_ELEMENT* g_packet_plugin_list;
 /* We need to specify the order of plugins */
 static LIST_ELEMENT* g_active_packet_plugin_list;
 
-int init_packet_plugin_list() {
+int init_packet_plugin_list(void) {
 #ifdef __linux__
-    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_START__)();
-    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_END__)();
+    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_START__)(void);
+    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_END__)(void);
 #else
     // __asm("alias for this variable in assembly");
-    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_START__)() __asm("section$start$__DATA$__pktplugininit");
-    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_END__)() __asm("section$end$__DATA$__pktplugininit");
+    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_START__)(void) __asm("section$start$__DATA$__pktplugininit");
+    extern PACKET_PLUGIN* (*__PACKET_PLUGIN_LIST_END__)(void) __asm("section$end$__DATA$__pktplugininit");
 #endif
-    PACKET_PLUGIN* (**func)();
+    PACKET_PLUGIN* (**func)(void);
     int i = 0;
     for (func = &__PACKET_PLUGIN_LIST_START__; func < &__PACKET_PLUGIN_LIST_END__; ++i, ++func) {
         insert_data(&g_packet_plugin_list, (*func)());
@@ -50,7 +50,7 @@ static void save_one_packet_plugin(void* plugin, void* unused) {
     conf_parser_add_value("module", ((PACKET_PLUGIN*)plugin)->name);
 }
 
-void save_active_packet_plugin_list() {
+void save_active_packet_plugin_list(void) {
     list_traverse(g_active_packet_plugin_list, save_one_packet_plugin, NULL);
 }
 
@@ -63,7 +63,7 @@ void save_active_packet_plugin_list() {
 #define CHK_FUNC(func) \
     if (func == NULL) continue;
 
-void packet_plugin_destroy() {
+void packet_plugin_destroy(void) {
     LIST_ELEMENT *plugin_info = g_packet_plugin_list; // Destroy everything, not just active ones
     if (g_packet_plugin_list == NULL) return;
     do {
@@ -98,7 +98,7 @@ RESULT packet_plugin_process_config_file(const char* filepath) {
     return SUCCESS;
 }
 
-RESULT packet_plugin_validate_params() {
+RESULT packet_plugin_validate_params(void) {
     LIST_ELEMENT *plugin_info = g_active_packet_plugin_list;
     if (g_active_packet_plugin_list == NULL) return SUCCESS;
     do {
@@ -109,7 +109,7 @@ RESULT packet_plugin_validate_params() {
     return SUCCESS;
 }
 
-void packet_plugin_load_default_params() {
+void packet_plugin_load_default_params(void) {
     LIST_ELEMENT *plugin_info = g_active_packet_plugin_list;
     if (g_active_packet_plugin_list == NULL) return;
     do {
@@ -118,7 +118,7 @@ void packet_plugin_load_default_params() {
     } while ((plugin_info = plugin_info->next));
 }
 
-void packet_plugin_print_cmdline_help() {
+void packet_plugin_print_cmdline_help(void) {
     LIST_ELEMENT *plugin_info = g_packet_plugin_list;
     if (g_packet_plugin_list == NULL) return;
     PR_RAW("\n以下是可用的数据包修改插件及其选项：\n");
@@ -163,7 +163,7 @@ void packet_plugin_set_auth_round(int round) {
     } while ((plugin_info = plugin_info->next));
 }
 
-void packet_plugin_print_banner() {
+void packet_plugin_print_banner(void) {
     LIST_ELEMENT *plugin_info = g_active_packet_plugin_list;
     if (g_active_packet_plugin_list == NULL) return;
     do {
@@ -172,7 +172,7 @@ void packet_plugin_print_banner() {
     } while ((plugin_info = plugin_info->next));
 }
 
-void packet_plugin_save_config() {
+void packet_plugin_save_config(void) {
     LIST_ELEMENT *plugin_info = g_active_packet_plugin_list;
     if (g_active_packet_plugin_list == NULL) return;
     do {

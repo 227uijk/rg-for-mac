@@ -29,14 +29,16 @@ static PACKET_BUILDER* g_builder = NULL;
 /* Original MentoHUST flavor, with function name changed */
 static uint8_t* hash_md5_pwd(uint8_t id, const uint8_t *md5Seed, int seedLen, const char* password)
 {
-	uint8_t md5Src[80];
-	int md5Len = strlen(password);
+	uint8_t md5Src[1 + PASSWORD_MAX_LEN + MD5_CHALLENGE_DIGEST_SIZE];
+	size_t pwdLen = strnlen(password, PASSWORD_MAX_LEN);
+	size_t sLen = seedLen > 0 ? (size_t)seedLen : 0;
+	if (sLen > MD5_CHALLENGE_DIGEST_SIZE) {
+		sLen = MD5_CHALLENGE_DIGEST_SIZE;
+	}
 	md5Src[0] = id;
-	memcpy(md5Src + 1, password, md5Len);
-	md5Len++;
-	memcpy(md5Src + md5Len, md5Seed, seedLen);
-	md5Len += seedLen;
-	return ComputeHash(md5Src, md5Len);
+	memcpy(md5Src + 1, password, pwdLen);
+	memcpy(md5Src + 1 + pwdLen, md5Seed, sLen);
+	return ComputeHash(md5Src, (UINT4)(1 + pwdLen + sLen));
 }
 
 void builder_set_eth_field(struct _packet_builder* this, int field, const uint8_t* val) {
@@ -143,7 +145,7 @@ int builder_build_packet(struct _packet_builder* this, uint8_t* buffer) {
     }
 }
 
-static PACKET_BUILDER* packet_builder_new() {
+static PACKET_BUILDER* packet_builder_new(void) {
     PACKET_BUILDER* this = (PACKET_BUILDER*)malloc(sizeof(PACKET_BUILDER));
     if (this == NULL) {
         PR_ERRNO("数据包生成器主结构内存分配失败");
@@ -155,6 +157,7 @@ static PACKET_BUILDER* packet_builder_new() {
     this->priv = (packet_builder_priv*)malloc(sizeof(packet_builder_priv));
     if (this->priv == NULL) {
         PR_ERRNO("数据包生成器私有结构内存分配失败");
+        free(this);
         return NULL;
     }
     memset(this->priv, 0, sizeof(packet_builder_priv));
@@ -168,11 +171,11 @@ static PACKET_BUILDER* packet_builder_new() {
     return this;
 }
 
-PACKET_BUILDER* packet_builder_get() {
+PACKET_BUILDER* packet_builder_get(void) {
     return g_builder == NULL ? packet_builder_new() : g_builder;
 }
 
-void packet_builder_destroy() {
+void packet_builder_destroy(void) {
     if (g_builder) {
         chk_free((void**)&((packet_builder_priv*)g_builder->priv)->md5_seed);
         chk_free((void**)&g_builder->priv);

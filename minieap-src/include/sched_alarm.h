@@ -1,6 +1,8 @@
 #ifndef _MINIEAP_SCHED_ALARM_H
 #define _MINIEAP_SCHED_ALARM_H
 
+#include "minieap_common.h"
+
 /*
  * The scheduler based on alarm()
  *
@@ -24,6 +26,6 @@ void unschedule_alarm(int id);
 /*
  * Initializes the scheduler. E.g. install the signal handler.
  */
-RESULT sched_alarm_init();
-void sched_alarm_destroy();
+RESULT sched_alarm_init(void);
+void sched_alarm_destroy(void);
 #endif

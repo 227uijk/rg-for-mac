@@ -31,7 +31,8 @@ static void libpcap_packet_handler(uint8_t* vthis, const struct pcap_pkthdr* pkt
 }
 
 RESULT libpcap_set_ifname(struct _if_impl* this, const char* ifname) {
-    strncpy(PRIV->ifname, ifname, IFNAMSIZ);
+    strncpy(PRIV->ifname, ifname, IFNAMSIZ - 1);
+    PRIV->ifname[IFNAMSIZ - 1] = '\0';
     return SUCCESS;
 }
 
@@ -59,22 +60,28 @@ RESULT libpcap_prepare_interface(struct _if_impl* this) {
 
     char _filter_str[30] = {0};
     struct bpf_program _bpf;
-    sprintf(_filter_str, "ether proto 0x%hx", PRIV->proto);
+    snprintf(_filter_str, sizeof(_filter_str), "ether proto 0x%hx", PRIV->proto);
     if (pcap_compile(PRIV->pcapdev, &_bpf, _filter_str, 0, 0) < 0) {
         PR_ERR("libpcap 过滤器编译失败");
+        pcap_close(PRIV->pcapdev);
+        PRIV->pcapdev = NULL;
         return FAILURE;
     }
 
     if (pcap_setfilter(PRIV->pcapdev, &_bpf) < 0) {
         PR_ERR("libpcap 过滤器设置失败");
+        pcap_freecode(&_bpf);
+        pcap_close(PRIV->pcapdev);
+        PRIV->pcapdev = NULL;
         return FAILURE;
     }
+    pcap_freecode(&_bpf);
     return SUCCESS;
 }
 
 RESULT libpcap_start_capture(struct _if_impl* this) {
-    pcap_loop(PRIV->pcapdev, -1, libpcap_packet_handler, (uint8_t*)this);
-    return SUCCESS; /* No use if it's blocking... */
+    int ret = pcap_loop(PRIV->pcapdev, -1, libpcap_packet_handler, (uint8_t*)this);
+    return ret == PCAP_ERROR ? FAILURE : SUCCESS;
 }
 
 RESULT libpcap_stop_capture(struct _if_impl* this) {
@@ -103,7 +110,7 @@ void libpcap_destroy(IF_IMPL* this) {
     free(this);
 }
 
-IF_IMPL* libpcap_new() {
+IF_IMPL* libpcap_new(void) {
     IF_IMPL* this = (IF_IMPL*)malloc(sizeof(IF_IMPL));
     if (this == NULL) {
         PR_ERRNO("libpcap 主结构内存分配失败");
@@ -133,4 +140,4 @@ IF_IMPL* libpcap_new() {
     this->description = "采用 libpcap 进行通信的可移植网络接口模块";
     return this;
 }
-IF_IMPL_INIT(libpcap_new);
+IF_IMPL_INIT(libpcap_new)

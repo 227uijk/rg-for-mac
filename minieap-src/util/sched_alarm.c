@@ -44,7 +44,12 @@ static void print_list(LIST_ELEMENT** list) {
 #endif
 
 static void set_alarm(int time) {
-    alarm(time);
+    if (time <= 0) {
+        alarm(0);
+        g_last_set_time = 0;
+        return;
+    }
+    alarm((unsigned int)time);
     g_last_set_time = time;
 }
 
@@ -54,52 +59,68 @@ static int find_min_remaining(LIST_ELEMENT* list) {
 
     for (_curr = list; _curr; _curr = _curr->next) {
 #define CURR ((ALARM_EVENT*)_curr->content)
-        if (CURR->remaining != 0 && CURR->remaining< _min) {
+        if (!CURR->marked_delete && CURR->remaining > 0 && CURR->remaining < _min) {
             _min = CURR->remaining;
         }
+#undef CURR
     }
-    return _min;
+    return _min == INT_MAX ? 0 : _min;
 }
 
 static void update_remaining_single(void* alarm_event, void* secs) {
 #define EVENT ((ALARM_EVENT*)alarm_event)
-    EVENT->remaining -= *(int*)secs;
+    if (!EVENT->marked_delete) {
+        EVENT->remaining -= *(int*)secs;
+    }
+}
+
+static void update_remaining_clamped(void* alarm_event, void* secs) {
+    if (!EVENT->marked_delete) {
+        EVENT->remaining -= *(int*)secs;
+        if (EVENT->remaining <= 0) {
+            EVENT->remaining = 1;
+        }
+    }
 }
 
 static void fire_single(void* alarm_event, void* unused) {
-    if (EVENT->remaining <= 0) {
+    (void)unused;
+    if (!EVENT->marked_delete && EVENT->remaining <= 0) {
         EVENT->func(EVENT->user);
     }
 }
 
 /* cmpfunc: 0 = match (should be cleaned / not valid), other = unmatch */
 static int alarm_valid_cmpfunc(void* unused, void* alarm_event) {
+    (void)unused;
     return EVENT->remaining > 0 && EVENT->marked_delete == FALSE;
 }
 
 void alarm_sig_handler(int sig) {
+    (void)sig;
     g_ringing = TRUE;
 #ifdef DEBUG
     PR_DBG("RING!");
     print_list(&g_alarm_list);
 #endif
 
-    /* We need to avoid maniputing the alarm list during traverse,so
+    /* We need to avoid manipulating the alarm list during traverse, so
      * 1. Update all the remaining time fields before calling user func
      *    to make sure schedule_alarm works.
-     *    Or find_min_remaining in user func may return some value that
-     *    will expire just in this triggered alarm.
      * 2. Call user func, and prevent removing/adding nodes during this process.
      *    This will ensure the list's integrity during traversing.
      * 3. Apply deletion / insertion, clean up expired alarms.
      */
-    list_traverse(g_alarm_list, update_remaining_single, &g_last_set_time);
+    int elapsed = g_last_set_time;
+    g_last_set_time = 0;
+    list_traverse(g_alarm_list, update_remaining_single, &elapsed);
     list_traverse(g_alarm_list, fire_single, NULL);
 
     /* Clean up expired and mark-as-delete alarms */
     remove_data(&g_alarm_list, NULL, alarm_valid_cmpfunc, TRUE);
 
-    /* Append newly scheduled alarms */
+    /* Append newly scheduled alarms (filtering out any cancelled while pending) */
+    remove_data(&g_alarm_list_add_temp, NULL, alarm_valid_cmpfunc, TRUE);
     list_concat(&g_alarm_list, g_alarm_list_add_temp);
     /* Prepare for further new lists */
     g_alarm_list_add_temp = NULL;
@@ -114,14 +135,24 @@ void alarm_sig_handler(int sig) {
     g_ringing = FALSE;
 }
 
-RESULT sched_alarm_init() {
-    signal(SIGALRM, alarm_sig_handler);
+RESULT sched_alarm_init(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = alarm_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    /* Omit SA_RESTART so a pending capture read returns promptly to the main loop. */
+    sa.sa_flags = 0;
+    if (sigaction(SIGALRM, &sa, NULL) < 0) {
+        signal(SIGALRM, alarm_sig_handler);
+    }
     return SUCCESS;
 }
 
-void sched_alarm_destroy() {
+void sched_alarm_destroy(void) {
+    set_alarm(0);
     list_destroy(&g_alarm_list, TRUE);
-    alarm(0);
+    list_destroy(&g_alarm_list_add_temp, TRUE);
+    g_ringing = FALSE;
 }
 
 static void alarm_mark_as_delete_single(void* alarm_event, void* id) {
@@ -137,15 +168,44 @@ static int alarm_event_id_node_cmpfunc(void* id, void* node) {
     return 1;
 }
 
+static void block_sigalrm(sigset_t* old_set) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGALRM);
+    sigprocmask(SIG_BLOCK, &set, old_set);
+}
+
+static int sigalrm_is_pending(void) {
+    sigset_t pending;
+    sigemptyset(&pending);
+    return sigpending(&pending) == 0 && sigismember(&pending, SIGALRM) == 1;
+}
+
 void unschedule_alarm(int id) {
+    if (id <= 0) {
+        return;
+    }
     if (g_ringing) {
         list_traverse(g_alarm_list, alarm_mark_as_delete_single, &id);
+        list_traverse(g_alarm_list_add_temp, alarm_mark_as_delete_single, &id);
 #ifdef DEBUG
         PR_DBG("Marked event id = %d as deletion", id);
         print_list(&g_alarm_list);
 #endif
     } else {
-        remove_data(&g_alarm_list, &id, alarm_event_id_node_cmpfunc, TRUE);
+        sigset_t old_set;
+        block_sigalrm(&old_set);
+        if (sigalrm_is_pending()) {
+            list_traverse(g_alarm_list, alarm_mark_as_delete_single, &id);
+            list_traverse(g_alarm_list_add_temp, alarm_mark_as_delete_single, &id);
+        } else {
+            remove_data(&g_alarm_list, &id, alarm_event_id_node_cmpfunc, TRUE);
+            remove_data(&g_alarm_list_add_temp, &id, alarm_event_id_node_cmpfunc, TRUE);
+            if (g_alarm_list == NULL) {
+                set_alarm(0);
+            }
+        }
+        sigprocmask(SIG_SETMASK, &old_set, NULL);
 #ifdef DEBUG
         PR_DBG("Removed event id = %d", id);
         print_list(&g_alarm_list);
@@ -154,6 +214,13 @@ void unschedule_alarm(int id) {
 }
 
 int schedule_alarm(int secs, void (*func)(void*), void* user) {
+    if (func == NULL) {
+        return -1;
+    }
+    if (secs <= 0) {
+        secs = 1;
+    }
+
     ALARM_EVENT* _event = (ALARM_EVENT*)malloc(sizeof(ALARM_EVENT));
     if (_event == NULL) {
         PR_ERR("无法为闹钟事件分配内存");
@@ -173,13 +240,24 @@ int schedule_alarm(int secs, void (*func)(void*), void* user) {
         print_list(&g_alarm_list_add_temp);
 #endif
     } else {
-        /* Not ringing. Time to next alarm should be obtained by alarm(0) */
-        int _curr_remaining = alarm(0);
-        /* When there is no alarm set, alarm(0) would be 0. Fix to INT_MAX for comparsion */
-        if (_curr_remaining == 0) _curr_remaining = INT_MAX;
-        /* Reset since we stopped the alarm half way. */
-        set_alarm(_curr_remaining < secs ? _curr_remaining : secs);
-        insert_data(&g_alarm_list, _event);
+        sigset_t old_set;
+        block_sigalrm(&old_set);
+        if (sigalrm_is_pending()) {
+            /* A SIGALRM is already queued; let the handler process existing alarms
+             * first and then splice this new alarm in with its full duration. */
+            insert_data(&g_alarm_list_add_temp, _event);
+        } else {
+            unsigned int _curr_remaining = alarm(0);
+            if (g_last_set_time > 0 && _curr_remaining <= (unsigned int)g_last_set_time) {
+                int elapsed = g_last_set_time - (int)_curr_remaining;
+                if (elapsed > 0) {
+                    list_traverse(g_alarm_list, update_remaining_clamped, &elapsed);
+                }
+            }
+            insert_data(&g_alarm_list, _event);
+            set_alarm(find_min_remaining(g_alarm_list));
+        }
+        sigprocmask(SIG_SETMASK, &old_set, NULL);
 #ifdef DEBUG
         PR_DBG("New alarm event added");
         print_list(&g_alarm_list);
