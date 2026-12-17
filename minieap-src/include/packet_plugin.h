@@ -144,26 +144,26 @@ typedef struct _packet_plugin {
 } PACKET_PLUGIN;
 
 /* Initialize list of available plugins */
-int init_packet_plugin_list();
+int init_packet_plugin_list(void);
 /* Add this plugin to the active plugin list. May add the same plugin twice */
 RESULT select_packet_plugin(const char* name);
 /* Save all active plugins' name to file */
-void save_active_packet_plugin_list();
+void save_active_packet_plugin_list(void);
 /*
  * The event dispatchers!
  * Normally they will notify all active plugins about these events,
  * but a few of them work a bit differently. Take a look at `packet_plugin/packet_plugin.c`
  * for details.
  */
-void packet_plugin_destroy();
+void packet_plugin_destroy(void);
 RESULT packet_plugin_process_cmdline_opts(int argc, char* argv[]);
-RESULT packet_plugin_validate_params();
-void packet_plugin_print_banner();
-void packet_plugin_load_default_params();
+RESULT packet_plugin_validate_params(void);
+void packet_plugin_print_banner(void);
+void packet_plugin_load_default_params(void);
 RESULT packet_plugin_process_config_file(const char* filepath);
-void packet_plugin_print_cmdline_help();
+void packet_plugin_print_cmdline_help(void);
 RESULT packet_plugin_prepare_frame(ETH_EAP_FRAME* frame);
 RESULT packet_plugin_on_frame_received(ETH_EAP_FRAME* frame);
 void packet_plugin_set_auth_round(int round);
-void packet_plugin_save_config();
+void packet_plugin_save_config(void);
 #endif

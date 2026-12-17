@@ -3126,6 +3126,12 @@ size_t gbconv8(const char *src, size_t srclen, char *dst, size_t dstlen)
         else
         {
             /* 1xxxxxxx xxxxxxxx */
+            if (cursrc + 1 >= endsrc)
+            {
+                gbconv8_FILL_DEST('?');
+                cursrc++;
+                break;
+            }
             byte2 = *(cursrc + 1);
             if (byte2 == 0)
             {

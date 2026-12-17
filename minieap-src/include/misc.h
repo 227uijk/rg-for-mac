@@ -38,15 +38,15 @@ int shortopt2longindex(int opt, const struct option* longopts, int array_len);
 /* 10110001b -> 10001101b */
 uint8_t bit_reverse(uint8_t in);
 
-void gbk2utf8(char* out, char* in, size_t len);
-void pr_info_gbk(char* in, size_t inlen);
+void gbk2utf8(const char* in, size_t inlen, char* out, size_t outlen);
+void pr_info_gbk(const char* in, size_t inlen);
 
 /*
  * Similar to daemon() but simpler.
  * Could avoid uclibc's daemon() bug, which causes hang
  * on pthread_create() later.
  */
-RESULT go_background();
+RESULT go_background(void);
 
 /*
  * Duplicate/Free/Print string array

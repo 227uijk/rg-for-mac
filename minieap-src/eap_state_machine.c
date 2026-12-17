@@ -12,7 +12,10 @@
 #include "sched_alarm.h"
 #include "pid_lock.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct _state_mach_priv {
@@ -59,9 +62,9 @@ static const uint8_t ETH_P_PAE_BYTES[2] = {0x88, 0x8e};
 
 #define PRIV (&g_priv) // I like pointers!
 
-static void disable_state_watchdog();
+static void disable_state_watchdog(void);
 
-static void eap_state_machine_reset() {
+static void eap_state_machine_reset(void) {
     disable_state_watchdog();
     free_frame(&PRIV->last_recv_frame);
     PRIV->state_last_count = 0;
@@ -71,7 +74,7 @@ static void eap_state_machine_reset() {
     memmove(PRIV->server_mac, BCAST_ADDR, sizeof(BCAST_ADDR));
 }
 
-RESULT eap_state_machine_init() {
+RESULT eap_state_machine_init(void) {
     IF_IMPL* _if_impl = get_if_impl();
     char buf[IFNAMSIZ] = {0};
 
@@ -85,7 +88,7 @@ RESULT eap_state_machine_init() {
     return PRIV->packet_builder == NULL ? FAILURE : SUCCESS;
 }
 
-void eap_state_machine_destroy() {
+void eap_state_machine_destroy(void) {
     packet_builder_destroy();
     PRIV->packet_builder = NULL;
     free_frame(&PRIV->last_recv_frame);
@@ -131,6 +134,11 @@ static RESULT state_mach_send_challenge_response(ETH_EAP_FRAME* request) {
     uint8_t _buf[FRAME_BUF_SIZE] = {0};
     ETH_EAP_FRAME _response;
     IF_IMPL* _if_impl = get_if_impl();
+
+    if (request == NULL || request->actual_len < sizeof(FRAME_HEADER) + 1 + MD5_CHALLENGE_DIGEST_SIZE) {
+        PR_ERR("收到的 MD5-Challenge 帧长度不足");
+        return FAILURE;
+    }
 
     set_outgoing_eth_fields(PRIV->packet_builder);
     PRIV->packet_builder->set_eap_fields(PRIV->packet_builder,
@@ -198,13 +206,50 @@ static int g_in_capture_callback = 0;
 // instead, set once and never reset.
 static int g_ever_sent_start = 0;
 
+// Async-signal-safe request flags. Signal/alarm handlers only set a flag and
+// call pcap_breakloop(); the main thread acts on them right after pcap_loop()
+// returns, eliminating all re-entrant libpcap calls on macOS.
+static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_stop_from_control_file = 0;
+static volatile sig_atomic_t g_reauth_requested = 0;
+static volatile sig_atomic_t g_restart_requested = 0;
+static volatile sig_atomic_t g_watchdog_requested = 0;
+static void (*volatile g_pending_cb)(void*) = NULL;
+static void* volatile g_pending_cb_arg = NULL;
+
+static void wake_capture_loop(void) {
+    IF_IMPL* _if_impl = get_if_impl();
+    if (_if_impl != NULL) {
+        _if_impl->stop_capture(_if_impl);
+    }
+}
+
+void eap_state_machine_request_stop(int from_control_file) {
+    if (from_control_file) {
+        g_stop_from_control_file = 1;
+    }
+    g_stop_requested = 1;
+    wake_capture_loop();
+}
+
+void eap_state_machine_request_reauth(void) {
+    g_reauth_requested = 1;
+    wake_capture_loop();
+}
+
+void eap_state_machine_post_callback(void (*cb)(void*), void* arg) {
+    g_pending_cb_arg = arg;
+    g_pending_cb = cb;
+    wake_capture_loop();
+}
+
 /*
  * Best-effort notification to the server that we are going away, so it does
  * not keep holding our session (and rejecting the next login attempt) until
  * its own idle timeout expires. Safe to call even if we never got past
  * EAPOL-Start, or if nothing was ever initialized.
  */
-void eap_state_machine_send_logoff() {
+void eap_state_machine_send_logoff(void) {
     if (PRIV->packet_builder == NULL) {
         return; // Never initialized
     }
@@ -227,10 +272,15 @@ void eap_state_machine_send_logoff() {
 // fire later and restart an auth that already went through.
 static int g_retry_alarm_id = 0;
 
+// Set between a requested re-auth's Logoff and its fresh Start, so the Failure
+// some servers answer a Logoff with is not taken for a drop and retried twice.
+static int g_reauth_pending = 0;
+
 static RESULT state_mach_process_success(ETH_EAP_FRAME* frame) {
     PROG_CONFIG* _cfg = get_program_config();
     unschedule_alarm(g_retry_alarm_id);
     g_retry_alarm_id = 0;
+    g_reauth_pending = 0; // A Success that lands inside the re-auth delay finishes it
     if (PRIV->auth_round == _cfg->auth_round) {
         PR_INFO("认证成功");
         pid_lock_mark_online(); // Let outside supervisors know we are truly online now
@@ -245,39 +295,70 @@ static RESULT state_mach_process_success(ETH_EAP_FRAME* frame) {
     }
 }
 
-static void restart_auth(void* unused) {
+static void restart_auth_alarm_cb(void* unused) {
+    (void)unused;
+    g_restart_requested = 1;
+    wake_capture_loop();
+}
+
+static void perform_restart_auth(void) {
     // eap_state_machine_reset() zeroes fail_count, which used to mean every
     // retry started counting from 0 again and --max-fail could never trigger:
     // a wrong password kept retrying forever. Only a success clears it now.
     int _fail_count = PRIV->fail_count;
     g_retry_alarm_id = 0;
+    g_reauth_pending = 0;
     eap_state_machine_reset();
     PRIV->fail_count = _fail_count;
     switch_to_state(EAP_STATE_START_SENT, NULL);
 }
 
+static void perform_reauth(void) {
+    if (PRIV->packet_builder == NULL) {
+        return;
+    }
+    PR_INFO("收到重新认证请求，正在下线并重新认证");
+    pid_lock_clear_online();
+    disable_state_watchdog();
+    unschedule_alarm(g_retry_alarm_id);
+    g_retry_alarm_id = 0;
+    g_restart_requested = 0;
+    g_watchdog_requested = 0;
+    if (g_ever_sent_start) {
+        state_mach_send_eapol_simple(EAPOL_LOGOFF);
+    }
+    PRIV->fail_count = 0; // A fresh attempt the user asked for, not another strike
+    g_reauth_pending = 1;
+    g_retry_alarm_id = schedule_alarm(2, restart_auth_alarm_cb, NULL);
+}
+
 static RESULT state_mach_process_failure(ETH_EAP_FRAME* frame) {
     PROG_CONFIG* _cfg = get_program_config();
+    if (g_reauth_pending) {
+        return SUCCESS; // Our own Logoff being acknowledged; the restart is already scheduled
+    }
     if (PRIV->state == EAP_STATE_SUCCESS) {
         /* Server forced us offline, not auth failing */
         pid_lock_clear_online(); // No longer truly online, whether we retry or exit next
         if (_cfg->restart_on_logoff) {
             /* Wait for this state transition to FAILURE finish */
             PR_WARN("认证掉线，稍后将重新开始认证……");
-            schedule_alarm(1, restart_auth, NULL);
+            unschedule_alarm(g_retry_alarm_id);
+            g_retry_alarm_id = schedule_alarm(1, restart_auth_alarm_cb, NULL);
         } else {
             PR_ERR("认证掉线，正在退出……");
             exit(EXIT_FAILURE);
         }
     } else {
         /* Fail during auth */
-        if (++PRIV->fail_count == _cfg->max_failures) {
+        PRIV->fail_count++;
+        if (_cfg->max_failures > 0 && PRIV->fail_count >= _cfg->max_failures) {
             PR_ERR("认证失败 %d 次，已达到指定次数，正在退出……", PRIV->fail_count);
             exit(EXIT_FAILURE);
         } else {
             PR_WARN("认证失败 %d 次，将在 %d 秒或服务器请求后重试……", PRIV->fail_count, _cfg->wait_after_fail_secs);
             unschedule_alarm(g_retry_alarm_id);
-            g_retry_alarm_id = schedule_alarm(_cfg->wait_after_fail_secs, restart_auth, NULL);
+            g_retry_alarm_id = schedule_alarm(_cfg->wait_after_fail_secs, restart_auth_alarm_cb, NULL);
         }
     }
     return SUCCESS;
@@ -291,29 +372,40 @@ static RESULT state_mach_process_failure(ETH_EAP_FRAME* frame) {
  * and switch to next state (to send response)
  */
 void eap_state_machine_recv_handler(ETH_EAP_FRAME* frame) {
+    if (frame == NULL || frame->content == NULL
+            || frame->actual_len < sizeof(ETHERNET_HEADER) + sizeof(EAPOL_HEADER)) {
+        return;
+    }
     g_in_capture_callback = 1; // Left at 1 if a failure path below calls exit(); that's fine, see the flag's comment
     /* Keep a copy of the frame, since if_impl may not hold it */
     if (PRIV->last_recv_frame != NULL) {
         free_frame(&PRIV->last_recv_frame);
     }
     PRIV->last_recv_frame = frame_duplicate(frame);
+    if (PRIV->last_recv_frame == NULL) {
+        g_in_capture_callback = 0;
+        return;
+    }
     packet_plugin_on_frame_received(PRIV->last_recv_frame);
 
     EAPOL_TYPE _eapol_type = frame->header->eapol_hdr.type[0];
-    if (_eapol_type == EAP_PACKET) {
+    if (_eapol_type == EAP_PACKET
+            && frame->actual_len >= sizeof(ETHERNET_HEADER) + sizeof(EAPOL_HEADER) + 4) {
         /* We don't want to handle other types here */
-        EAP_TYPE _eap_type = frame->header->eap_hdr.type[0];
         EAP_CODE _eap_code = frame->header->eap_hdr.code[0];
 
         switch (_eap_code) {
             case EAP_REQUEST:
+                if (frame->actual_len < sizeof(FRAME_HEADER)) {
+                    break;
+                }
                 /*
                  * Store server's MAC addr, do not use broadcast after.
                  */
                 memmove(PRIV->server_mac, frame->header->eth_hdr.src_mac, 6);
-                if (_eap_type == IDENTITY) {
+                if (frame->header->eap_hdr.type[0] == IDENTITY) {
                     switch_to_state(EAP_STATE_IDENTITY_SENT, frame);
-                } else if (_eap_type == MD5_CHALLENGE) {
+                } else if (frame->header->eap_hdr.type[0] == MD5_CHALLENGE) {
                     switch_to_state(EAP_STATE_CHALLENGE_SENT, frame);
                 }
                 break;
@@ -335,23 +427,45 @@ void eap_state_machine_recv_handler(ETH_EAP_FRAME* frame) {
  * Re-transmit the response to last frame, in case the authentication server
  * stops responding.
  */
-static void reset_state_watchdog();
+static void reset_state_watchdog(void);
 static void state_watchdog(void* unused) {
-    switch_to_state(PRIV->state, PRIV->last_recv_frame);
-    reset_state_watchdog();
+    (void)unused;
+    g_watchdog_requested = 1;
+    wake_capture_loop();
 }
 
 /*
  * Set a new watchdog for current state
  */
-static void reset_state_watchdog() {
+static void reset_state_watchdog(void) {
     unschedule_alarm(PRIV->state_alarm_id);
     PRIV->state_alarm_id = schedule_alarm(CFG_STAGE_TIMEOUT, state_watchdog, NULL);
 }
 
-static void disable_state_watchdog() {
+static void disable_state_watchdog(void) {
     unschedule_alarm(PRIV->state_alarm_id);
     PRIV->state_alarm_id = 0;
+}
+
+/*
+ * Sleep for `seconds` of monotonic time even when interrupted by 1s SIGALRM
+ * control-request polling, but abort immediately if stop was requested.
+ */
+static void wait_monotonic_interruptible(int seconds) {
+    struct timespec start, now, req;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (!g_stop_requested) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long elapsed_ns = (long long)(now.tv_sec - start.tv_sec) * 1000000000LL
+                             + (long long)(now.tv_nsec - start.tv_nsec);
+        long long remain_ns = (long long)seconds * 1000000000LL - elapsed_ns;
+        if (remain_ns <= 0) {
+            break;
+        }
+        req.tv_sec = (time_t)(remain_ns / 1000000000LL);
+        req.tv_nsec = (long)(remain_ns % 1000000000LL);
+        nanosleep(&req, NULL);
+    }
 }
 
 /*
@@ -364,6 +478,13 @@ static RESULT trans_to_preparing(ETH_EAP_FRAME* frame) {
     PR_INFO("========================");
     PR_INFO("MiniEAP " VERSION "已启动");
     IF_IMPL* _if_impl = get_if_impl();
+    if (g_stop_requested) {
+        if (g_stop_from_control_file) {
+            PR_INFO("收到停止请求，正在退出……");
+        }
+        disable_state_watchdog();
+        return SUCCESS;
+    }
     if (get_program_config()->logoff_before_start) {
         // A run that died without logging off (shutdown, crash, lid closed) can
         // leave the server holding our old session; it then answers the next
@@ -371,10 +492,56 @@ static RESULT trans_to_preparing(ETH_EAP_FRAME* frame) {
         // with no network until a manual stop/start sends the Logoff for us.
         PR_INFO("正在发送 EAPOL-Logoff 清除服务器上可能残留的旧会话");
         state_mach_send_eapol_simple(EAPOL_LOGOFF);
-        sleep(2);
+        wait_monotonic_interruptible(2);
+    }
+    if (g_stop_requested) {
+        if (g_stop_from_control_file) {
+            PR_INFO("收到停止请求，正在退出……");
+        }
+        disable_state_watchdog();
+        return SUCCESS;
     }
     RESULT ret = switch_to_state(EAP_STATE_START_SENT, frame);
-    _if_impl->start_capture(_if_impl); // Blocking...
+    while (!g_stop_requested) {
+        RESULT cap_ret = _if_impl->start_capture(_if_impl); // Returns on breakloop or error
+        if (g_stop_requested) {
+            if (g_stop_from_control_file) {
+                PR_INFO("收到停止请求，正在退出……");
+            }
+            break;
+        }
+        int handled = 0;
+        if (g_reauth_requested) {
+            g_reauth_requested = 0;
+            perform_reauth();
+            handled = 1;
+        }
+        if (g_restart_requested) {
+            g_restart_requested = 0;
+            perform_restart_auth();
+            handled = 1;
+        }
+        if (g_watchdog_requested) {
+            g_watchdog_requested = 0;
+            if (PRIV->state != EAP_STATE_SUCCESS && PRIV->state != EAP_STATE_FAILURE
+                    && PRIV->state != EAP_STATE_UNKNOWN) {
+                switch_to_state(PRIV->state, PRIV->last_recv_frame);
+                reset_state_watchdog();
+            }
+            handled = 1;
+        }
+        if (g_pending_cb != NULL) {
+            void (*cb)(void*) = g_pending_cb;
+            void* arg = g_pending_cb_arg;
+            g_pending_cb = NULL;
+            g_pending_cb_arg = NULL;
+            cb(arg);
+            handled = 1;
+        }
+        if (IS_FAIL(cap_ret) || !handled) {
+            break;
+        }
+    }
     return ret;
 }
 
@@ -418,7 +585,7 @@ RESULT switch_to_state(EAP_STATE state, ETH_EAP_FRAME* frame) {
     if (PRIV->state == state) {
         PROG_CONFIG* _cfg = get_program_config();
         PRIV->state_last_count++;
-        if (PRIV->state_last_count == _cfg->max_retries) {
+        if (_cfg->max_retries > 0 && PRIV->state_last_count >= _cfg->max_retries) {
             PR_ERR("在 %d 状态已经停留了 %d 次，达到指定次数，正在退出……", PRIV->state, _cfg->max_retries);
             exit(EXIT_FAILURE);
         }
@@ -432,9 +599,10 @@ RESULT switch_to_state(EAP_STATE state, ETH_EAP_FRAME* frame) {
         reset_state_watchdog();
     }
 
-    for (i = 0; i < sizeof(g_transition_table) / sizeof(STATE_TRANSITION); ++i) {
+    for (i = 0; i < (int)(sizeof(g_transition_table) / sizeof(STATE_TRANSITION)); ++i) {
         if (state == g_transition_table[i].state) {
-            if (IS_FAIL(g_transition_table[i].trans_func(frame))) {
+            if (g_transition_table[i].trans_func != NULL
+                    && IS_FAIL(g_transition_table[i].trans_func(frame))) {
                 exit(EXIT_FAILURE);
             } else {
                 PRIV->state = state;
@@ -442,6 +610,6 @@ RESULT switch_to_state(EAP_STATE state, ETH_EAP_FRAME* frame) {
             return SUCCESS;
         }
     }
-    PR_WARN("%d 状态未定义");
+    PR_WARN("%d 状态未定义", (int)state);
     return SUCCESS;
 }

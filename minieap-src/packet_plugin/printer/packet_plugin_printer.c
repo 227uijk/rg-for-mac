@@ -5,12 +5,14 @@
 #include <stdio.h>
 
 RESULT printer_prepare_frame(struct _packet_plugin* this, ETH_EAP_FRAME* frame) {
-    PR_INFO("We send one! %d %d\n", frame->actual_len,frame->buffer_len);
+    (void)this;
+    PR_INFO("We send one! %zu %zu\n", frame->actual_len, frame->buffer_len);
     return SUCCESS;
 }
 
 RESULT printer_on_frame_received(struct _packet_plugin* this, ETH_EAP_FRAME* frame) {
-    PR_INFO("We got one! %d %d\n", frame->actual_len,frame->buffer_len);
+    (void)this;
+    PR_INFO("We got one! %zu %zu\n", frame->actual_len, frame->buffer_len);
     return SUCCESS;
 }
 
@@ -18,7 +20,7 @@ void printer_destroy(struct _packet_plugin* this) {
     free(this);
 }
 
-PACKET_PLUGIN* packet_plugin_printer_new() {
+PACKET_PLUGIN* packet_plugin_printer_new(void) {
     PACKET_PLUGIN* this = (PACKET_PLUGIN*)malloc(sizeof(PACKET_PLUGIN));
     if (this == NULL) {
         PR_ERRNO("Printer 插件主结构内存分配失败");

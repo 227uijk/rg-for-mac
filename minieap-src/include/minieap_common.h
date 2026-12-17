@@ -14,7 +14,7 @@ typedef enum _function_result {
 #define MAX_LINE_LEN 100
 
 /* Max path length */
-#define MAX_PATH 260
+#define MAX_PATH 1024
 
 #define TRUE 1
 #define FALSE 0

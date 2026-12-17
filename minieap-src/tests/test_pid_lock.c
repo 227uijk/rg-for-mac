@@ -54,6 +54,16 @@ int main(void) {
     assert(pid_lock_lock() == SUCCESS);
     assert(pid_lock_save_pid() == SUCCESS);
 
+    char online_path[128];
+    snprintf(online_path, sizeof(online_path), "%s.online", path);
+    assert(access(online_path, F_OK) != 0);
+    assert(pid_lock_mark_online() == SUCCESS);
+    assert(access(online_path, F_OK) == 0);
+    pid_lock_clear_online();
+    assert(access(online_path, F_OK) != 0);
+    assert(pid_lock_mark_online() == SUCCESS);
+    assert(access(online_path, F_OK) == 0);
+
     char actual[32];
     char expected[32];
     read_file(path, actual, sizeof(actual));
@@ -61,6 +71,7 @@ int main(void) {
     assert(strcmp(actual, expected) == 0);
 
     assert(pid_lock_destroy() == SUCCESS);
+    assert(access(online_path, F_OK) != 0);
     assert(access(path, F_OK) == 0);
     read_file(path, actual, sizeof(actual));
     assert(actual[0] == '\0');
@@ -96,5 +107,26 @@ int main(void) {
 #endif
     unlink(link_path);
     unlink(target_path);
+
+    char req_pid[] = "/tmp/ruijie-pid-lock-req-XXXXXX";
+    int req_fd = mkstemp(req_pid);
+    assert(req_fd >= 0);
+    close(req_fd);
+    test_config.pidfile = req_pid;
+    char req_path[MAX_PATH + 32];
+    snprintf(req_path, sizeof(req_path), "%s%s", req_pid, PID_LOCK_REQUEST_STOP);
+    assert(pid_lock_request_pending(PID_LOCK_REQUEST_STOP) == FALSE);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == FALSE);
+    assert(pid_lock_write_request(PID_LOCK_REQUEST_STOP) == SUCCESS);
+    assert(pid_lock_request_pending(PID_LOCK_REQUEST_STOP) == TRUE);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_REAUTH) == FALSE);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == TRUE);
+    assert(access(req_path, F_OK) != 0);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == FALSE);
+    assert(symlink(req_pid, req_path) == 0);
+    assert(pid_lock_request_pending(PID_LOCK_REQUEST_STOP) == FALSE);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == FALSE); // Not a regular file
+    unlink(req_path);
+    unlink(req_pid);
     return 0;
 }

@@ -67,11 +67,11 @@ typedef struct _packet_builder {
  *
  * Return: an instance of this struct, with all methods above set up
  */
-PACKET_BUILDER* packet_builder_get();
+PACKET_BUILDER* packet_builder_get(void);
 
 /*
  * Destroy the instance
  * Can be used to free memory
  */
-void packet_builder_destroy();
+void packet_builder_destroy(void);
 #endif

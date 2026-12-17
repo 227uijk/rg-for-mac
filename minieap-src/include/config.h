@@ -164,7 +164,7 @@ typedef struct _prog_config {
 /*
  * Default settings
  */
-void load_default_params();
+void load_default_params(void);
 
 /*
  * Fill in the PROG_CONFIG->conffile field only.
@@ -185,20 +185,20 @@ RESULT parse_config_file(const char* filename);
 /*
  * If everything is given
  */
-RESULT validate_params();
+RESULT validate_params(void);
 
 /*
  * Atexit
  */
-void free_config();
+void free_config(void);
 
 /*
  * Save to file
  */
-RESULT save_config_file();
+RESULT save_config_file(void);
 
-PROG_CONFIG* get_program_config();
-EAP_CONFIG* get_eap_config();
-PROXY_CONFIG* get_proxy_config();
+PROG_CONFIG* get_program_config(void);
+EAP_CONFIG* get_eap_config(void);
+PROXY_CONFIG* get_proxy_config(void);
 
 #endif

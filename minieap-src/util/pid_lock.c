@@ -1,4 +1,5 @@
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
@@ -16,6 +17,7 @@
 #define PID_STRING_BUFFER_SIZE 12
 #define PID_FILE_NONE "none"
 #define ONLINE_SUFFIX ".online"
+#define COMPANION_PATH_BUF_SIZE (MAX_PATH + 32)
 
 static int pid_lock_fd = 0; // 0 = uninitialized, -1 = disabled
 
@@ -53,7 +55,7 @@ RESULT pid_lock_init(const char* pidfile) {
 
 // Return SUCCESS: We handled the incident and are ready to proceed (i.e. only when user asked)
 // Return FAILURE: We could not handle, or we do not want to proceed
-static RESULT pid_lock_handle_multiple_instance() {
+static RESULT pid_lock_handle_multiple_instance(void) {
     char readbuf[PID_STRING_BUFFER_SIZE]; // 12 is big enough to hold PID number
     if (lseek(pid_lock_fd, 0, SEEK_SET) < 0) {
         PR_ERRNO("无法读取其他 MiniEAP 进程的 PID");
@@ -96,7 +98,7 @@ static RESULT pid_lock_handle_multiple_instance() {
     }
 }
 
-RESULT pid_lock_save_pid() {
+RESULT pid_lock_save_pid(void) {
     if (pid_lock_fd == 0) {
         PR_WARN("PID 文件尚未初始化");
         return FAILURE;
@@ -127,7 +129,7 @@ RESULT pid_lock_save_pid() {
     return SUCCESS;
 }
 
-RESULT pid_lock_lock() {
+RESULT pid_lock_lock(void) {
     if (pid_lock_fd == 0) {
         PR_WARN("PID 文件尚未初始化");
         return FAILURE;
@@ -153,7 +155,7 @@ RESULT pid_lock_lock() {
     return SUCCESS;
 }
 
-RESULT pid_lock_destroy() {
+RESULT pid_lock_destroy(void) {
     pid_lock_clear_online();
 
     if (pid_lock_fd <= 0) {
@@ -168,24 +170,27 @@ RESULT pid_lock_destroy() {
     return SUCCESS;
 }
 
-// Returns FAILURE only on unexpected I/O error; missing pidfile config is not an error here.
-static int build_online_path(char* buf, size_t buf_size) {
+// Returns FALSE if pidfile is unset/disabled or the resulting path would overflow buf.
+static int build_companion_path(char* buf, size_t buf_size, const char* suffix) {
     const char* pidfile = get_program_config() ? get_program_config()->pidfile : NULL;
-    if (pidfile == NULL || strcmp(pidfile, PID_FILE_NONE) == 0) {
+    if (pidfile == NULL || strcmp(pidfile, PID_FILE_NONE) == 0 || suffix == NULL) {
         return FALSE;
     }
-    int written = snprintf(buf, buf_size, "%s%s", pidfile, ONLINE_SUFFIX);
+    int written = snprintf(buf, buf_size, "%s%s", pidfile, suffix);
     return written > 0 && (size_t)written < buf_size;
 }
 
-RESULT pid_lock_mark_online() {
-    char online_path[600];
-    if (!build_online_path(online_path, sizeof(online_path))) {
+RESULT pid_lock_mark_online(void) {
+    char online_path[COMPANION_PATH_BUF_SIZE];
+    if (!build_companion_path(online_path, sizeof(online_path), ONLINE_SUFFIX)) {
         return SUCCESS; // Nothing to mark, not an error
     }
     int open_flags = O_WRONLY | O_CREAT | O_TRUNC;
 #ifdef O_NOFOLLOW
     open_flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
 #endif
     int fd = open(online_path, open_flags, 0644);
     if (fd < 0) {
@@ -196,10 +201,48 @@ RESULT pid_lock_mark_online() {
     return SUCCESS;
 }
 
-void pid_lock_clear_online() {
-    char online_path[600];
-    if (!build_online_path(online_path, sizeof(online_path))) {
+void pid_lock_clear_online(void) {
+    char online_path[COMPANION_PATH_BUF_SIZE];
+    if (!build_companion_path(online_path, sizeof(online_path), ONLINE_SUFFIX)) {
         return;
     }
     unlink(online_path);
+}
+
+int pid_lock_write_request(const char* suffix) {
+    char path[COMPANION_PATH_BUF_SIZE];
+    int open_flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+    open_flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+    if (!build_companion_path(path, sizeof(path), suffix)) {
+        return FAILURE;
+    }
+    int fd = open(path, open_flags, 0644);
+    if (fd < 0) {
+        return FAILURE;
+    }
+    close(fd);
+    return SUCCESS;
+}
+
+int pid_lock_request_pending(const char* suffix) {
+    char path[COMPANION_PATH_BUF_SIZE];
+    struct stat info;
+    return build_companion_path(path, sizeof(path), suffix)
+        && lstat(path, &info) == 0 && S_ISREG(info.st_mode);
+}
+
+int pid_lock_take_request(const char* suffix) {
+    char path[COMPANION_PATH_BUF_SIZE];
+    struct stat info;
+    if (!build_companion_path(path, sizeof(path), suffix)
+            || lstat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
+        return FALSE;
+    }
+    unlink(path);
+    return TRUE;
 }

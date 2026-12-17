@@ -44,22 +44,30 @@ void hex2char(uint8_t hex, char* out) {
 }
 
 char* my_itoa(int val, char* buf, uint32_t radix) {
+    if (radix < 2 || radix > 16) {
+        buf[0] = '\0';
+        return buf;
+    }
+    char* curr_pos = buf;
+    char* rev_pos = buf;
+    unsigned int uval;
     if (val < 0) {
-        buf[0] = '-';
-        val = -val; /* For easier dividing */
+        *curr_pos++ = '-';
+        rev_pos = curr_pos;
+        uval = (unsigned int)(-(val + 1)) + 1U;
+    } else {
+        uval = (unsigned int)val;
     }
 
-    char* curr_pos = buf;
     do { /* Fill it in reversed order */
-        *curr_pos++ = HEX2LOWER(val % radix);
-        val /= radix;
-    } while (val > 0);
+        *curr_pos++ = HEX2LOWER(uval % radix);
+        uval /= radix;
+    } while (uval > 0);
 
     *curr_pos-- = 0;
 
     char tmp;
-    char* rev_pos = buf;
-    while (rev_pos < curr_pos) { /* Reverse the buffer to get normal order */
+    while (rev_pos < curr_pos) { /* Reverse the digits to get normal order */
         tmp = *curr_pos;
         *curr_pos-- = *rev_pos;
         *rev_pos++ = tmp;
@@ -87,38 +95,73 @@ uint8_t bit_reverse(uint8_t in) {
     return half_reverse_table[in & 0xf] << 4 | half_reverse_table[(in & 0xf0) >> 4];
 }
 
-void gbk2utf8(char* in, size_t inlen, char* out, size_t outlen) {
+void gbk2utf8(const char* in, size_t inlen, char* out, size_t outlen) {
+    if (out == NULL || outlen == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (in == NULL || inlen == 0) {
+        return;
+    }
 #ifdef ENABLE_ICONV
-    iconv_t _cd = iconv_open("utf-8", "gbk");
-    if (_cd == NULL) {
+    iconv_t _cd = iconv_open("UTF-8", "GB18030");
+    if (_cd == (iconv_t)-1) {
+        _cd = iconv_open("UTF-8", "GBK");
+    }
+    if (_cd == (iconv_t)-1) {
         PR_WARN("无法从 iconv 获取编码描述符，服务器消息可能会出现乱码");
-        memmove(out, in, inlen);
+        size_t copy_len = inlen < outlen - 1 ? inlen : outlen - 1;
+        memmove(out, in, copy_len);
+        out[copy_len] = '\0';
     } else {
-        iconv(_cd, &in, &inlen, &out, &outlen);
+        char* in_ptr = (char*)in;
+        size_t in_left = inlen;
+        char* out_ptr = out;
+        size_t out_left = outlen - 1;
+        while (in_left > 0 && out_left > 0) {
+            size_t res = iconv(_cd, &in_ptr, &in_left, &out_ptr, &out_left);
+            if (res == (size_t)-1) {
+                if (errno == EILSEQ || errno == EINVAL) {
+                    if (out_left > 0) {
+                        *out_ptr++ = '?';
+                        out_left--;
+                    }
+                    in_ptr++;
+                    in_left--;
+                } else {
+                    break;
+                }
+            }
+        }
+        *out_ptr = '\0';
         iconv_close(_cd);
     }
 #elif defined(ENABLE_GBCONV)
     gbconv8(in, inlen, out, outlen);
 #else
-    memmove(out, in, inlen);
+    size_t copy_len = inlen < outlen - 1 ? inlen : outlen - 1;
+    memmove(out, in, copy_len);
+    out[copy_len] = '\0';
 #endif
 }
 
-void pr_info_gbk(char* in, size_t inlen) {
-    size_t _utf8_size = inlen << 2;
+void pr_info_gbk(const char* in, size_t inlen) {
+    if (in == NULL || inlen == 0) {
+        return;
+    }
+    size_t _utf8_size = (inlen << 2) + 1;
     char* _utf8_buf = (char*)malloc(_utf8_size);
-    memset(_utf8_buf, 0, _utf8_size);
     if (_utf8_buf != NULL) {
+        memset(_utf8_buf, 0, _utf8_size);
         gbk2utf8(in, inlen, _utf8_buf, _utf8_size);
         PR_INFO("%s", _utf8_buf);
         free(_utf8_buf);
     } else {
-        _utf8_buf = in;
-        PR_INFO("%s", _utf8_buf);
+        PR_INFO("%.*s", (int)inlen, in);
     }
 }
 
-RESULT go_background() {
+RESULT go_background(void) {
     pid_t pid;
 
     pid = fork();

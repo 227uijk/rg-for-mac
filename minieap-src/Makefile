@@ -13,7 +13,7 @@ endif
 ifeq ($(ENABLE_ICONV),true)
 COMMON_CFLAGS += -DENABLE_ICONV
 ifeq ($(LIBICONV_STANDALONE),true)
-COMMON_LDFLAGS += -liconv
+LIBS += -liconv
 endif
 endif
 
@@ -49,12 +49,16 @@ minieap: $(BUILD_MODULES)
 
 .PHONY: clean
 clean:
-	rm -f minieap.service minieap.1.gz tests/test_pid_lock
+	rm -f minieap.service minieap.1.gz tests/test_pid_lock tests/test_sched_alarm tests/test_rjv3_and_utils
 
 .PHONY: test
 test:
-	$(CC) -Wall -Iinclude -o tests/test_pid_lock tests/test_pid_lock.c util/pid_lock.c
+	$(CC) -Wall -Wextra -Iinclude -o tests/test_pid_lock tests/test_pid_lock.c util/pid_lock.c
 	./tests/test_pid_lock
+	$(CC) -Wall -Wextra -Iinclude -o tests/test_sched_alarm tests/test_sched_alarm.c util/sched_alarm.c util/linkedlist.c
+	./tests/test_sched_alarm
+	$(CC) -Wall -Wextra $(if $(filter true,$(ENABLE_ICONV)),-DENABLE_ICONV,) -Iinclude -Ipacket_plugin/rjv3 -o tests/test_rjv3_and_utils tests/test_rjv3_and_utils.c util/misc.c util/linkedlist.c util/packet_util.c packet_plugin/rjv3/packet_plugin_rjv3_prop.c $(if $(filter true,$(ENABLE_ICONV)),$(if $(filter true,$(LIBICONV_STANDALONE)),-liconv,),)
+	./tests/test_rjv3_and_utils
 
 define my-dir
 $(dir $(lastword $(MAKEFILE_LIST)))
