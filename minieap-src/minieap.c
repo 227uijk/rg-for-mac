@@ -127,7 +127,7 @@ static int init_cfg(int argc, char* argv[]) {
     return SUCCESS;
 }
 
-static int init_if() {
+static int init_if(void) {
     PROG_CONFIG* cfg = get_program_config();
     IF_IMPL* if_impl;
 
@@ -152,7 +152,7 @@ static int init_if() {
     return SUCCESS;
 }
 
-static void apply_log_daemon_params() {
+static void apply_log_daemon_params(void) {
     PROG_CONFIG* cfg = get_program_config();
 
     if (cfg->daemon_type != DAEMON_FOREGROUND) {
@@ -167,7 +167,7 @@ static void apply_log_daemon_params() {
     start_log();
 }
 
-static void exit_handler() {
+static void exit_handler(void) {
     eap_state_machine_send_logoff(); // Must run before the interface is torn down
     free_if_impl();
     packet_plugin_destroy();
@@ -190,12 +190,43 @@ static void exit_handler() {
  * (and everything atexit() runs) then happens back on the main thread, once
  * pcap_loop() has actually returned - see the end of trans_to_preparing().
  */
-static void signal_handler(int signal) {
+static void signal_handler(int sig) {
+    (void)sig;
     IF_IMPL* _if_impl = get_if_impl();
     if (_if_impl != NULL) {
-        _if_impl->stop_capture(_if_impl);
+        eap_state_machine_request_stop(0);
     } else {
-        exit(0); // Never started capturing yet, nothing unsafe to interrupt
+        _exit(0); // Never started capturing yet, nothing unsafe to interrupt
+    }
+}
+
+/*
+ * Polls once a second for "<pidfile>.stop" / "<pidfile>.reauth" written by the
+ * unprivileged menu bar app. Runs in SIGALRM context, so it only sets flags and
+ * invokes pcap_breakloop(); the actual stop/reauth runs safely on the main thread.
+ */
+static void poll_control_requests(void* unused) {
+    (void)unused;
+    if (pid_lock_take_request(PID_LOCK_REQUEST_STOP)) {
+        eap_state_machine_request_stop(1);
+        return; // No need to keep polling
+    }
+    if (pid_lock_take_request(PID_LOCK_REQUEST_REAUTH_DHCP)) {
+        eap_state_machine_request_reauth_dhcp();
+    } else if (pid_lock_take_request(PID_LOCK_REQUEST_REAUTH)) {
+        eap_state_machine_request_reauth();
+    }
+    schedule_alarm(1, poll_control_requests, NULL);
+}
+
+static void install_signal_handler(int sig) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Omit SA_RESTART so blocking capture returns promptly
+    if (sigaction(sig, &sa, NULL) < 0) {
+        signal(sig, signal_handler);
     }
 }
 
@@ -208,21 +239,21 @@ int main(int argc, char* argv[]) {
 
     // macOS's "do shell script ... with administrator privileges" (what the
     // menu bar app uses to launch and later stop us) spawns its child with
-    // SIGHUP/SIGINT/SIGTERM already blocked in the inherited signal mask.
-    // signal() only sets the handler/disposition - it does not touch that
-    // mask, so without this, none of these signals are ever delivered here
-    // no matter what handler is installed, and only SIGKILL ever gets us:
-    // no clean shutdown, no EAPOL-Logoff, no "MiniEAP 已退出" in the log.
+    // SIGHUP/SIGINT/SIGTERM/SIGALRM blocked in the inherited thread signal mask.
+    // sigaction() only sets the disposition - it does not touch that mask, so
+    // without unblocking them here, none of these signals (including alarm()
+    // timers for control-file polling, watchdogs, and retries) ever deliver.
     sigset_t _unblock_set;
     sigemptyset(&_unblock_set);
     sigaddset(&_unblock_set, SIGHUP);
     sigaddset(&_unblock_set, SIGINT);
     sigaddset(&_unblock_set, SIGTERM);
+    sigaddset(&_unblock_set, SIGALRM);
     sigprocmask(SIG_UNBLOCK, &_unblock_set, NULL);
 
-	signal(SIGHUP, signal_handler);
-	signal(SIGINT, signal_handler);
-	signal(SIGTERM, signal_handler);
+    install_signal_handler(SIGHUP);
+    install_signal_handler(SIGINT);
+    install_signal_handler(SIGTERM);
 
     if (IS_FAIL(init_cfg(argc, argv))) {
         return FAILURE;
@@ -250,6 +281,13 @@ int main(int argc, char* argv[]) {
         PR_ERR("PID 文件写入失败，认证进程将退出");
         return FAILURE;
     }
+
+    // Leftovers from a previous run must not stop or re-auth this one. Polled
+    // only after daemonizing: pending alarm() timers do not survive fork().
+    pid_lock_take_request(PID_LOCK_REQUEST_STOP);
+    pid_lock_take_request(PID_LOCK_REQUEST_REAUTH);
+    pid_lock_take_request(PID_LOCK_REQUEST_REAUTH_DHCP);
+    schedule_alarm(1, poll_control_requests, NULL);
 
     switch_to_state(EAP_STATE_PREPARING, NULL);
 

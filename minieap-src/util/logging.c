@@ -19,21 +19,24 @@
 #define LOG_FORMAT_BUFFER_SIZE 1024
 #define DEFAULT_LOG_FILE "/tmp/minieap.log"
 
-static char g_time_buffer[20]; // Buffer for time output
 static char* g_log_path = DEFAULT_LOG_FILE; // Log file path
 static FILE* g_log_fp = NULL; // Log destination
 static LOG_DEST g_dest = LOG_TO_CONSOLE;
 
-static char* get_formatted_date() {
+static char* format_date_into(char* buf, size_t buf_size) {
 	time_t time_tmp;
-	struct tm* time_s;
+	struct tm time_s;
 
 	time(&time_tmp);
-	time_s = localtime(&time_tmp);
+	if (localtime_r(&time_tmp, &time_s) == NULL) {
+		snprintf(buf, buf_size, "0000/00/00 00:00:00");
+		return buf;
+	}
 
-	sprintf(g_time_buffer, "%d/%d/%d %d:%02d:%02d", time_s->tm_year + 1900, time_s->tm_mon + 1,
-				time_s->tm_mday, time_s->tm_hour, time_s->tm_min, time_s->tm_sec);
-	return g_time_buffer;
+	snprintf(buf, buf_size, "%d/%d/%d %d:%02d:%02d",
+				time_s.tm_year + 1900, time_s.tm_mon + 1,
+				time_s.tm_mday, time_s.tm_hour, time_s.tm_min, time_s.tm_sec);
+	return buf;
 }
 
 /*
@@ -52,22 +55,29 @@ static void print_raw_line(FILE* log_file, const char* log_format, va_list argpt
  */
 static void print_detail_line(FILE* log_file, const char* log_level,
                       const char* func_name, const char* log_format, va_list argptr) {
+	char time_buffer[32];
 	char format_buffer[LOG_FORMAT_BUFFER_SIZE];
     int _strlen;
 
+    format_date_into(time_buffer, sizeof(time_buffer));
     if (func_name != NULL && func_name[0] != 0) {
 	    snprintf(format_buffer, LOG_FORMAT_BUFFER_SIZE, "[%s][%s](%s) %s",
-	            get_formatted_date(), log_level, func_name, log_format);
+	            time_buffer, log_level, func_name, log_format);
 	} else {
 	    snprintf(format_buffer, LOG_FORMAT_BUFFER_SIZE, "[%s][%s] %s",
-	             get_formatted_date(), log_level, log_format);
+	             time_buffer, log_level, log_format);
 	}
 
 	/* Append a newline if not exist */
-	_strlen = strlen(format_buffer);
-	if (format_buffer[_strlen - 1] != '\n') {
-	    format_buffer[_strlen] = '\n';
-	    format_buffer[_strlen + 1] = 0;
+	_strlen = (int)strlen(format_buffer);
+	if (_strlen > 0 && format_buffer[_strlen - 1] != '\n') {
+	    if (_strlen + 1 < LOG_FORMAT_BUFFER_SIZE) {
+	        format_buffer[_strlen] = '\n';
+	        format_buffer[_strlen + 1] = 0;
+	    } else {
+	        format_buffer[LOG_FORMAT_BUFFER_SIZE - 2] = '\n';
+	        format_buffer[LOG_FORMAT_BUFFER_SIZE - 1] = 0;
+	    }
 	}
 
 	print_raw_line(log_file, format_buffer, argptr);
@@ -105,7 +115,7 @@ void print_log_raw(const char* log_format, ...) {
 	va_end(argptr);
 }
 
-void start_log() {
+void start_log(void) {
 	switch (g_dest) {
 		case LOG_TO_CONSOLE:
 			g_log_fp = stdout;
@@ -117,6 +127,9 @@ void start_log() {
             }
 #ifdef O_NOFOLLOW
             log_flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+            log_flags |= O_CLOEXEC;
 #endif
             int log_fd = open(g_log_path, log_flags, 0644);
             g_log_fp = log_fd >= 0 ? fdopen(log_fd, "a") : NULL;
@@ -134,9 +147,11 @@ void start_log() {
 	}
 }
 
-void close_log() {
-    if (g_dest == LOG_TO_FILE)
+void close_log(void) {
+    if (g_log_fp != NULL && g_log_fp != stdout && g_log_fp != stderr) {
         fclose(g_log_fp);
+    }
+    g_log_fp = NULL;
 }
 
 void set_log_file_path(char* path) {

@@ -38,7 +38,7 @@ static void configure_log_by_daemon_type(DAEMON_TYPE daemon_type) {
     }
 }
 
-void load_default_params() {
+void load_default_params(void) {
 #define PCFG g_prog_config
     PCFG.pidfile = strdup(DEFAULT_PIDFILE);
     PCFG.logfile = strdup(DEFAULT_LOGFILE);
@@ -67,8 +67,12 @@ RESULT parse_cmdline_conf_file(int argc, char* argv[]) {
                 PR_ERR("--conf-file必须有一个参数");
                 return FAILURE;
             } else {
-                int _len = strnlen(argv[i + 1], MAX_PATH);
+                size_t _len = strnlen(argv[i + 1], MAX_PATH);
+                chk_free((void**)&g_prog_config.conffile);
                 g_prog_config.conffile = (char*)malloc(_len + 1);
+                if (g_prog_config.conffile == NULL) {
+                    return FAILURE;
+                }
                 strncpy(g_prog_config.conffile, argv[i + 1], _len);
                 g_prog_config.conffile[_len] = '\0';
             }
@@ -83,7 +87,7 @@ RESULT parse_cmdline_conf_file(int argc, char* argv[]) {
 
 #define _STR(x) #x
 #define STR(x) _STR(x)
-static void print_cmdline_help() {
+static void print_cmdline_help(void) {
     PR_RAW("这是一个允许私有扩展的 802.1x 客户端，可通过插件实现私有部分的认证。\n");
     PR_RAW("\n以下选项中，[]表示可选参数，<>表示必选参数。\n\n");
     PR_RAW(
@@ -146,7 +150,8 @@ static void parse_one_opt(const char* option, const char* argument) {
     } else if (ISOPT("nic")) {
         COPY_N_ARG_TO(g_prog_config.ifname, IFNAMSIZ);
     } else if (ISOPT("daemonize")) {
-        g_prog_config.daemon_type = atoi(argument) % 4;
+        int val = atoi(argument);
+        g_prog_config.daemon_type = (val >= 0 ? val : 0) % 4;
     } else if (ISOPT("pkt-plugin") || ISOPT("module")) {
         insert_data(&g_prog_config.packet_plugin_list, (void*)argument);
     } else if (ISOPT("if-impl")) {
@@ -266,7 +271,7 @@ RESULT parse_config_file(const char* filepath) {
     return SUCCESS;
 }
 
-RESULT save_config_file() {
+RESULT save_config_file(void) {
     char itoa_buf[12]; /* -2147483647\0 */
     conf_parser_free(); /* Save some meaningless lookup / free */
     conf_parser_add_value("username", g_eap_config.username);
@@ -292,7 +297,7 @@ RESULT save_config_file() {
  * Validate basic parameters (username, password, network interface).
  * If more than one of them is missing, refuse to proceed.
  */
-RESULT validate_params() {
+RESULT validate_params(void) {
 #define ASSERT_NOTIFY(x, msg) \
     if (x) { \
         PR_ERR(msg); \
@@ -311,7 +316,17 @@ RESULT validate_params() {
  * Free everything we created for options,
  * for e.g. char* produced by strdup() and lists by --module
  */
-void free_config() {
+static void secure_zero_string(char* str) {
+    if (str == NULL) {
+        return;
+    }
+    volatile char* p = str;
+    while (*p) {
+        *p++ = '\0';
+    }
+}
+
+void free_config(void) {
     chk_free((void**)&g_prog_config.ifname);
     chk_free((void**)&g_prog_config.pidfile);
     chk_free((void**)&g_prog_config.logfile);
@@ -320,19 +335,20 @@ void free_config() {
     list_destroy(&g_prog_config.packet_plugin_list, FALSE);
 
     chk_free((void**)&g_eap_config.username);
+    secure_zero_string(g_eap_config.password);
     chk_free((void**)&g_eap_config.password);
 
     chk_free((void**)&g_proxy_config.lan_ifname);
 }
 
-PROG_CONFIG* get_program_config() {
+PROG_CONFIG* get_program_config(void) {
     return &g_prog_config;
 }
 
-EAP_CONFIG* get_eap_config() {
+EAP_CONFIG* get_eap_config(void) {
     return &g_eap_config;
 }
 
-PROXY_CONFIG* get_proxy_config() {
+PROXY_CONFIG* get_proxy_config(void) {
     return &g_proxy_config;
 }

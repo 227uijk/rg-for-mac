@@ -7,7 +7,7 @@ LOCAL_SRC_FILES := \
     $(call all-c-files-under,rjv3_hashes)
 LOCAL_C_INCLUDES := rjv3_hashes
 LOCAL_CFLAGS :=
-LOCAL_LDFLAGS :=
+LOCAL_LDFLAGS := -lpthread
 LOCAL_MODULE := packet_plugin_rjv3
 
 include $(APPEND)

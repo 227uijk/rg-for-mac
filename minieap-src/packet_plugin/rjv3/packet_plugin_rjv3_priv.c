@@ -11,6 +11,7 @@
 #include "packet_util.h"
 #include "misc.h"
 #include "eap_state_machine.h"
+#include "pid_lock.h"
 #include "sched_alarm.h"
 #include "rjcrc16.h"
 #include "rjencode.h"
@@ -30,8 +31,10 @@
 #endif
 
 #define IS_MD5_FRAME(frame) \
-    (frame != NULL && frame->header->eapol_hdr.type[0] == EAP_PACKET \
-        && frame->header->eap_hdr.type[0] == MD5_CHALLENGE)
+    ((frame) != NULL && (frame)->content != NULL \
+        && (frame)->actual_len >= sizeof(FRAME_HEADER) \
+        && (frame)->header->eapol_hdr.type[0] == EAP_PACKET \
+        && (frame)->header->eap_hdr.type[0] == MD5_CHALLENGE)
 
 static void rjv3_set_dhcp_en(uint8_t* dhcp_en_arr, DHCP_TYPE dhcp_type) {
     dhcp_en_arr[3] = (dhcp_type != DHCP_NONE);
@@ -48,7 +51,8 @@ static void rjv3_set_local_mac(uint8_t* mac_buf) {
 }
 
 static void rjv3_set_pwd_hash(uint8_t* hash_buf, ETH_EAP_FRAME* request) {
-    if (IS_MD5_FRAME(request)) {
+    if (IS_MD5_FRAME(request)
+            && request->actual_len >= sizeof(FRAME_HEADER) + 1 + 16) {
         uint8_t* _hash_buf;
         EAP_CONFIG* _eap_config = get_eap_config();
 
@@ -71,7 +75,7 @@ static void rjv3_set_ipv6_addr(uint8_t* ll_slaac, uint8_t* ll_temp, uint8_t* glo
     _ip_curr = _ip_list;
 
 #define IP_ELEM ((IP_ADDR*)(_ip_curr->content))
-    do {
+    while (_ip_curr != NULL) {
         if (IP_ELEM->family == AF_INET6) {
             if ((IP_ELEM->ip[0] & 0xf0) == 0x20) { // 2xxx:: Global scope (ROUGH)
                 memmove(global, IP_ELEM->ip, 16);
@@ -85,7 +89,9 @@ static void rjv3_set_ipv6_addr(uint8_t* ll_slaac, uint8_t* ll_temp, uint8_t* glo
                 }
             }
         }
-    } while ((_ip_curr = _ip_curr->next));
+        _ip_curr = _ip_curr->next;
+    }
+#undef IP_ELEM
     list_destroy(&_ip_list, TRUE);
 }
 
@@ -93,9 +99,15 @@ static void rjv3_set_v3_hash(uint8_t* hash_buf, ETH_EAP_FRAME* request) {
     uint8_t* _v3_buf;
 
     /* computeV4 returns its internal buffer, which can not be freed */
-    if (IS_MD5_FRAME(request)) {
-        _v3_buf = computeV4(request->content + sizeof(FRAME_HEADER) + 1, /* position of MD5-Value */
-                            *(request->content + sizeof(FRAME_HEADER))); /* position of MD5-Value-Size */
+    if (IS_MD5_FRAME(request) && request->actual_len > sizeof(FRAME_HEADER)) {
+        size_t md5_len = *(request->content + sizeof(FRAME_HEADER));
+        if (sizeof(FRAME_HEADER) + 1 + md5_len <= request->actual_len) {
+            _v3_buf = computeV4(request->content + sizeof(FRAME_HEADER) + 1, /* position of MD5-Value */
+                                (int)md5_len); /* position of MD5-Value-Size */
+        } else {
+            uint8_t _v3_pad[RJV3_PAD_SIZE] = {0};
+            _v3_buf = computeV4(_v3_pad, RJV3_PAD_SIZE);
+        }
     } else {
         uint8_t _v3_pad[RJV3_PAD_SIZE] = {0};
         _v3_buf = computeV4(_v3_pad, RJV3_PAD_SIZE);
@@ -104,12 +116,15 @@ static void rjv3_set_v3_hash(uint8_t* hash_buf, ETH_EAP_FRAME* request) {
 }
 
 static void rjv3_set_service_name(uint8_t* name_buf, char* cmd_opt) {
-    memmove(name_buf, cmd_opt, strlen(cmd_opt));
+    if (cmd_opt == NULL) return;
+    memmove(name_buf, cmd_opt, strnlen(cmd_opt, RJV3_SIZE_SERVICE));
 }
 
 static void rjv3_set_secondary_dns(char* dns_ascii_buf, char* fake_dns) {
     if (fake_dns != NULL) {
-        memmove(dns_ascii_buf, fake_dns, strnlen(fake_dns, INET6_ADDRSTRLEN));
+        size_t len = strnlen(fake_dns, INET6_ADDRSTRLEN - 1);
+        memmove(dns_ascii_buf, fake_dns, len);
+        dns_ascii_buf[len] = '\0';
         return;
     }
 
@@ -119,7 +134,8 @@ static void rjv3_set_secondary_dns(char* dns_ascii_buf, char* fake_dns) {
 
     /* Only care about 2nd one */
     if (dns_list && dns_list->next) {
-        strncpy(dns_ascii_buf, dns_list->next->content, INET6_ADDRSTRLEN);
+        strncpy(dns_ascii_buf, dns_list->next->content, INET6_ADDRSTRLEN - 1);
+        dns_ascii_buf[INET6_ADDRSTRLEN - 1] = '\0';
     } else {
         PR_WARN("第二 DNS 地址获取错误。若认证失败，请用 --fake-dns2 指定第二 DNS 地址")
     }
@@ -129,7 +145,7 @@ static void rjv3_set_secondary_dns(char* dns_ascii_buf, char* fake_dns) {
 
 static void rjv3_set_hdd_serial(uint8_t* serial_buf, char* fake_serial) {
     if (fake_serial != NULL) {
-        memmove(serial_buf, fake_serial, strnlen(fake_serial, MAX_PROP_LEN));
+        memmove(serial_buf, fake_serial, strnlen(fake_serial, RJV3_SIZE_HDD_SER));
         return;
     }
 #ifdef __linux__
@@ -185,6 +201,22 @@ close_return:
 
 #define PRIV ((rjv3_priv*)(this->priv))
 
+static IP_ADDR* find_usable_ipv4(LIST_ELEMENT* list) {
+    for (LIST_ELEMENT* cur = list; cur != NULL; cur = cur->next) {
+        IP_ADDR* addr = (IP_ADDR*)cur->content;
+        if (addr == NULL || addr->family != AF_INET) {
+            continue;
+        }
+        // Ignore macOS/RFC 3927 link-local addresses (169.254.0.0/16) so double-auth
+        // waits for a real DHCP lease instead of mistaking a self-assigned IP for one.
+        if (addr->ip[0] == 169 && addr->ip[1] == 254) {
+            continue;
+        }
+        return addr;
+    }
+    return NULL;
+}
+
 static RESULT rjv3_get_dhcp_lease(struct _packet_plugin* this, DHCP_LEASE* lease) {
     IF_IMPL* _if = get_if_impl();
     if (_if == NULL) return FAILURE;
@@ -198,7 +230,7 @@ static RESULT rjv3_get_dhcp_lease(struct _packet_plugin* this, DHCP_LEASE* lease
     LIST_ELEMENT* _ip_list = NULL;
     IP_ADDR* _ipv4 = NULL;
     if (IS_FAIL(obtain_iface_ip_mask(_ifname, &_ip_list))
-            || (_ipv4 = find_ip_with_family(_ip_list, AF_INET)) == NULL) {
+            || (_ipv4 = find_usable_ipv4(_ip_list)) == NULL) {
 
         PR_ERR("IPv4 地址获取错误");
         goto fail;
@@ -215,7 +247,7 @@ static RESULT rjv3_get_dhcp_lease(struct _packet_plugin* this, DHCP_LEASE* lease
     IP_ADDR _dns1;
     _dns1.family = AF_INET;
     if (!PRIV->fake_dns1) {
-        if (IS_FAIL(obtain_dns_list(&_dns_list))) {
+        if (IS_FAIL(obtain_dns_list(&_dns_list)) || _dns_list == NULL) {
             PR_ERR("主 DNS 地址获取错误，请使用 --fake-dns1 选项手动指定主 DNS 地址");
             goto fail;
         }
@@ -385,23 +417,32 @@ RESULT rjv3_append_priv(struct _packet_plugin* this, ETH_EAP_FRAME* frame) {
     LIST_ELEMENT* _prop_list = NULL;
 
     rjv3_apply_bcast_addr(this, frame);
+    if (frame->header->eapol_hdr.type[0] == EAPOL_LOGOFF) {
+        rjv3_cancel_secondary_auth(this);
+        PRIV->dhcp_count = 0;
+        PRIV->succ_count = 0;
+        free_frame(&PRIV->duplicated_packet);
+        rjv3_keepalive_reset();
+    }
     rjv3_append_priv_header(this, frame);
 
     /* Let's make the big news! */
     _single_len = rjv3_append_common_fields(this, &_prop_list, IS_MD5_FRAME(frame));
     if (_single_len < 0) {
+        destroy_rjv3_prop_list(&_prop_list);
         return FAILURE;
     }
 
-    /* The Mods! */
-    _props_len += modify_rjv3_prop_list(_prop_list, PRIV->cmd_prop_mod_list);
+    /* The Mods! Modify in place; append_rjv3_prop_list_to_buffer computes the real serialized length. */
+    modify_rjv3_prop_list(_prop_list, PRIV->cmd_prop_mod_list);
 
     /* Actually read from sparse nodes into a unite buffer */
     _single_len = append_rjv3_prop_list_to_buffer(_prop_list, _std_prop_buf, FRAME_BUF_SIZE);
 
     if (_single_len > 0) {
-        _props_len += _single_len;
+        _props_len = _single_len;
     } else {
+        destroy_rjv3_prop_list(&_prop_list);
         return FAILURE;
     }
 
@@ -412,6 +453,7 @@ RESULT rjv3_append_priv(struct _packet_plugin* this, ETH_EAP_FRAME* frame) {
     if (_single_len >= 0) { // This time with '='
         _props_len += _single_len;
     } else {
+        destroy_rjv3_prop_list(&_prop_list);
         return FAILURE;
     }
 
@@ -430,9 +472,10 @@ RESULT rjv3_append_priv(struct _packet_plugin* this, ETH_EAP_FRAME* frame) {
 }
 
 static int rjv3_is_echokey_prop(void* unused, void* prop) {
+    (void)unused;
     RJ_PROP* _prop = (RJ_PROP*)prop;
 
-    if (_prop->header2.type == 0x1 && PROP_TO_CONTENT_SIZE(_prop) != 0) {
+    if (_prop->header2.type == 0x1 && PROP_TO_CONTENT_SIZE(_prop) >= 10) {
         return 0;
     }
     return 1;
@@ -441,50 +484,53 @@ static int rjv3_is_echokey_prop(void* unused, void* prop) {
 RESULT rjv3_process_result_prop(ETH_EAP_FRAME* frame) {
     LIST_ELEMENT* _srv_msg = NULL;
     RJ_PROP* _msg = NULL;
+    size_t _header_offset = sizeof(FRAME_HEADER) - sizeof(frame->header->eap_hdr.type);
+
+    if (frame == NULL || frame->content == NULL || frame->actual_len <= _header_offset) {
+        return SUCCESS;
+    }
 
     /* Success frames does not have EAP_HEADER.type,
      * and do not use EAP_HEADER.len since it once betrayed us
      */
     parse_rjv3_buf_to_prop_list(&_srv_msg,
-                                frame->content + sizeof(FRAME_HEADER)
-                                    - sizeof(frame->header->eap_hdr.type),
-                                frame->actual_len - sizeof(FRAME_HEADER)
-                                    + sizeof(frame->header->eap_hdr.type),
+                                frame->content + _header_offset,
+                                (int)(frame->actual_len - _header_offset),
                                 TRUE);
 
     /* Assume this server message is the first property */
     if (_srv_msg != NULL) {
         _msg = (RJ_PROP*)_srv_msg->content;
-        int _content_len = _msg->header2.len - HEADER2_SIZE_NO_MAGIC(_msg);
+        int _content_len = (int)(_msg->header2.len - HEADER2_SIZE_NO_MAGIC(_msg));
 
-        if (_content_len != 0) {
+        if (_content_len > 0) {
             PR_INFO("服务器通知：\n");
-            pr_info_gbk((char*)_msg->content, _content_len);
+            pr_info_gbk((char*)_msg->content, (size_t)_content_len);
         }
     }
     if (frame->header->eapol_hdr.type[0] == EAP_PACKET &&
             frame->header->eap_hdr.code[0] == EAP_SUCCESS) {
         _msg = find_rjv3_prop(_srv_msg, RJV3_TYPE_ACCOUNTING_MSG);
         if (_msg != NULL) {
-            int _content_len = _msg->header2.len - HEADER2_SIZE_NO_MAGIC(_msg);
+            int _content_len = (int)(_msg->header2.len - HEADER2_SIZE_NO_MAGIC(_msg));
 
-            if (_content_len != 0) {
+            if (_content_len > 0) {
                 PR_INFO("计费通知：\n");
-                pr_info_gbk((char*)_msg->content, _content_len);
+                pr_info_gbk((char*)_msg->content, (size_t)_content_len);
             }
         }
 
-        _msg = NULL;
         _msg = (RJ_PROP*)lookup_data(_srv_msg, NULL, rjv3_is_echokey_prop);
         if (_msg == NULL) {
             PR_ERR("无法找到 echo key 的位置，将不能进行心跳");
+            destroy_rjv3_prop_list(&_srv_msg);
             return FAILURE;
         } else {
             uint32_t _echokey = 0;
-            _echokey |= bit_reverse(~*(_msg->content + 6)) << 24;
-            _echokey |= bit_reverse(~*(_msg->content + 7)) << 16;
-            _echokey |= bit_reverse(~*(_msg->content + 8)) << 8;
-            _echokey |= bit_reverse(~*(_msg->content + 9));
+            _echokey |= (uint32_t)bit_reverse(~*(_msg->content + 6)) << 24;
+            _echokey |= (uint32_t)bit_reverse(~*(_msg->content + 7)) << 16;
+            _echokey |= (uint32_t)bit_reverse(~*(_msg->content + 8)) << 8;
+            _echokey |= (uint32_t)bit_reverse(~*(_msg->content + 9));
             rjv3_set_keepalive_echokey(_echokey);
             rjv3_set_keepalive_echono(rand() & 0xffff);
             rjv3_set_keepalive_dest_mac(frame->header->eth_hdr.src_mac);
@@ -494,9 +540,46 @@ RESULT rjv3_process_result_prop(ETH_EAP_FRAME* frame) {
     return SUCCESS;
 }
 
+static void rjv3_schedule_secondary_auth_cb(void* vthis) {
+    PACKET_PLUGIN* this = (PACKET_PLUGIN*)vthis;
+    if (this != NULL && this->priv != NULL) {
+        PRIV->secondary_auth_alarm_id = 0;
+    }
+    eap_state_machine_post_callback(rjv3_start_secondary_auth, vthis);
+}
+
+void rjv3_schedule_secondary_auth(struct _packet_plugin* this, int delay_secs) {
+    rjv3_cancel_secondary_auth(this);
+    PRIV->secondary_auth_alarm_id = schedule_alarm(delay_secs, rjv3_schedule_secondary_auth_cb, this);
+}
+
+void rjv3_cancel_secondary_auth(struct _packet_plugin* this) {
+    if (PRIV->secondary_auth_alarm_id > 0) {
+        unschedule_alarm(PRIV->secondary_auth_alarm_id);
+        PRIV->secondary_auth_alarm_id = 0;
+    }
+}
+
+void rjv3_run_dhcp_script(struct _packet_plugin* this, int force_dhcp) {
+    if (PRIV->dhcp_script == NULL || PRIV->dhcp_script[0] == '\0') {
+        return;
+    }
+    char cmd[MAX_PATH + 64];
+    int n = snprintf(cmd, sizeof(cmd), "export MINIEAP_FORCE_DHCP=%d; %s",
+                     force_dhcp ? 1 : 0, PRIV->dhcp_script);
+    if (n > 0 && (size_t)n < sizeof(cmd)) {
+        int rc = system(cmd);
+        (void)rc;
+    }
+}
+
 void rjv3_start_secondary_auth(void* vthis) {
     PACKET_PLUGIN* this = (PACKET_PLUGIN*)vthis;
     DHCP_LEASE _tmp_dhcp_lease = {0};
+
+    if (this == NULL || this->priv == NULL || PRIV->duplicated_packet == NULL) {
+        return;
+    }
 
     /* Try to fill out lease info to determine whether DHCP finished.
      * The addresses in lease info are not used here.
@@ -506,17 +589,29 @@ void rjv3_start_secondary_auth(void* vthis) {
         if (PRIV->dhcp_count > PRIV->max_dhcp_count) {
             rjv3_process_result_prop(PRIV->duplicated_packet); // Loads of texts
             free_frame(&PRIV->duplicated_packet); // Duplicated in process_success
-            schedule_alarm(1, rjv3_send_keepalive_timed, this);
+            PRIV->dhcp_count = 0;
+            PRIV->succ_count = 0;
+            if (PRIV->heartbeat_interval > 0) {
+                rjv3_keepalive_start(this);
+            }
+            pid_lock_mark_online();
             PR_ERR("无法获取 IPv4 地址等信息，将不会进行第二次认证而直接开始心跳");
         } else {
             PR_WARN("DHCP 可能尚未完成，将继续等待……");
-            schedule_alarm(5, rjv3_start_secondary_auth, this);
+            rjv3_schedule_secondary_auth(this, 5);
         }
         return;
     } else {
         PR_INFO("DHCP 完成，正在开始第二次认证");
-        free_frame(&PRIV->duplicated_packet); // Duplicated in process_success
+        /* When we run as a scheduled retry, the state machine's reset after
+         * the first Success already freed the frame last_recv_packet points
+         * to, and building the second START would read freed memory. The
+         * duplicate kept since process_success still describes that request,
+         * so lend it to last_recv_packet just for the send. */
+        PRIV->last_recv_packet = PRIV->duplicated_packet;
         switch_to_state(EAP_STATE_START_SENT, NULL);
+        free_frame(&PRIV->duplicated_packet); // Duplicated in process_success
+        PRIV->last_recv_packet = NULL;
         return;
     }
 }

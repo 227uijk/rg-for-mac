@@ -1,8 +1,10 @@
 #!/bin/zsh
-# Checks the bundle build.sh produced: run after ./build.sh.
+# Checks the bundle build.sh produced and runs helper unit tests: run after ./build.sh.
 set -euo pipefail
 
-BASE="${0:A:h:h:h}"
+TESTS_DIR="${0:A:h}"
+APP_SRC="${TESTS_DIR:h}"
+BASE="${APP_SRC:h}"
 APP="$BASE/RG For Mac.app"
 PLIST="$APP/Contents/Info.plist"
 GUI="$APP/Contents/MacOS/RGForMac"
@@ -26,5 +28,20 @@ done
 help_text="$("$MINIEAP" -h 2>&1)" || fail "minieap -h 运行失败"
 [[ "$help_text" == *"--password-env"* ]] || fail "minieap 不支持 --password-env"
 [[ "$help_text" == *"--logoff-first"* ]] || fail "minieap 不支持 --logoff-first"
+
+# Run Objective-C unit tests for AdminRunner & NetworkHelper
+TEST_BIN="$TESTS_DIR/test_app_helpers"
+trap '/bin/rm -f "$TEST_BIN"' EXIT
+/usr/bin/clang \
+  "$TESTS_DIR/test_app_helpers.m" \
+  "$APP_SRC/AdminRunner.m" \
+  "$APP_SRC/NetworkHelper.m" \
+  -fobjc-arc \
+  -Wall -Wextra -Werror=implicit-function-declaration \
+  -framework Foundation \
+  -framework Security \
+  -framework SystemConfiguration \
+  -o "$TEST_BIN"
+"$TEST_BIN"
 
 echo "OK"

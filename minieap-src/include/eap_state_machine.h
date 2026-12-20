@@ -71,18 +71,18 @@ typedef enum _eap_state {
 /*
  * Initialize the "machine"
  */
-RESULT eap_state_machine_init();
+RESULT eap_state_machine_init(void);
 
 /*
  * Free!
  */
-void eap_state_machine_destroy();
+void eap_state_machine_destroy(void);
 
 /*
  * Notify that we are waiting too long in intermediate states.
  * Can be called in alarm handler, and take actions to fix this (restart).
  */
-void notify_state_timeout();
+void notify_state_timeout(void);
 
 /*
  * Switch to specific state, and perform actions accordingly.
@@ -100,7 +100,24 @@ void eap_state_machine_recv_handler(ETH_EAP_FRAME* frame);
  * enough to have a session worth telling about. Safe to call at any time,
  * including before init or after things are torn down.
  */
-void eap_state_machine_send_logoff();
+void eap_state_machine_send_logoff(void);
+
+/*
+ * Async-signal-safe requests dispatched onto the main thread once pcap_loop()
+ * returns, avoiding any re-entrant libpcap calls from signal handlers.
+ */
+void eap_state_machine_request_stop(int from_control_file);
+void eap_state_machine_request_reauth(void);
+void eap_state_machine_request_reauth_dhcp(void);
+void eap_state_machine_post_callback(void (*cb)(void*), void* arg);
+
+/*
+ * Used by double-auth plugins (e.g. rjv3 -d 1) so the 1st EAP-Success does not
+ * write ".online" prematurely, and so a repair re-auth can request a one-shot
+ * forced DHCP renewal without mutating process environ across threads.
+ */
+void eap_state_machine_defer_online(void);
+int eap_state_machine_consume_force_dhcp(void);
 
 #endif
 

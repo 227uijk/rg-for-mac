@@ -123,13 +123,13 @@ typedef struct _if_impl {
  *
  * Return: number of plugins loaded
  */
-int init_if_impl_list();
+int init_if_impl_list(void);
 
 /*
  * Prints names and description of all interface implementations
  * Called when `--help` presents
  */
-void print_if_impl_list();
+void print_if_impl_list(void);
 
 /*
  * Select one implementation with given name for usage.
@@ -141,9 +141,9 @@ RESULT select_if_impl(const char* name);
 /*
  * Get the instance of selected implementation
  */
-IF_IMPL* get_if_impl();
+IF_IMPL* get_if_impl(void);
 /*
  * Free everything!
  */
-void free_if_impl();
+void free_if_impl(void);
 #endif

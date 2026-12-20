@@ -13,5 +13,5 @@
 #define DEFAULT_EAP_BCAST_ADDR      BROADCAST_STANDARD
 #define DEFAULT_DHCP_TYPE           DHCP_AFTER_AUTH
 
-PACKET_PLUGIN* packet_plugin_rjv3_new();
+PACKET_PLUGIN* packet_plugin_rjv3_new(void);
 #endif

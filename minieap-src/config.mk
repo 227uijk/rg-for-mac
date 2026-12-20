@@ -17,13 +17,13 @@ PLUGIN_MODULES += if_impl_libpcap
 # PLUGIN_MODULES += ifaddrs
 
 ENABLE_DEBUG  := false
-ENABLE_ICONV  := false
+ENABLE_ICONV  := true
 ENABLE_GBCONV := false
 STATIC_BUILD  := false
 
 # If your platform has iconv_* integrated into libc, change to false
 # Affects dynamic linking
-LIBICONV_STANDALONE := false
+LIBICONV_STANDALONE := true
 
 CUSTOM_CFLAGS :=
 CUSTOM_LDFLAGS :=

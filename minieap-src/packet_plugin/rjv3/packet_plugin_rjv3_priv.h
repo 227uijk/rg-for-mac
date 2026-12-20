@@ -125,6 +125,7 @@ typedef struct _packet_plugin_rjv3_priv {
     // Internal state variables
     int succ_count;
     int dhcp_count; // Used in double auth
+    int secondary_auth_alarm_id;
     ETH_EAP_FRAME* last_recv_packet;
     ETH_EAP_FRAME* duplicated_packet; // Used in double auth
 } rjv3_priv;
@@ -132,4 +133,7 @@ typedef struct _packet_plugin_rjv3_priv {
 RESULT rjv3_append_priv(struct _packet_plugin* this, ETH_EAP_FRAME* frame);
 RESULT rjv3_process_result_prop(ETH_EAP_FRAME* frame);
 void rjv3_start_secondary_auth(void* vthis);
+void rjv3_schedule_secondary_auth(struct _packet_plugin* this, int delay_secs);
+void rjv3_cancel_secondary_auth(struct _packet_plugin* this);
+void rjv3_run_dhcp_script(struct _packet_plugin* this, int force_dhcp);
 #endif

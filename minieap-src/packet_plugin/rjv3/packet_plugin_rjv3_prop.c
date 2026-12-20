@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <limits.h>
 
-RJ_PROP* new_rjv3_prop() {
+RJ_PROP* new_rjv3_prop(void) {
     RJ_PROP* _prop = (RJ_PROP*)malloc(sizeof(RJ_PROP));
     if (_prop == NULL) {
         PR_ERRNO("RJv3 字段结构内存分配失败");
@@ -34,7 +34,6 @@ int append_rjv3_prop(LIST_ELEMENT** list, uint8_t type, uint8_t* content, int le
     if (len > 0) {
         buf = memdup(content, len);
         if (buf == NULL) {
-            free(_prop);
             return -1;
         }
     }
@@ -62,7 +61,6 @@ int modify_rjv3_prop(LIST_ELEMENT* list, uint8_t type, uint8_t* content, int len
     if (len > 0) {
         buf = memdup(content, len);
         if (buf == NULL) {
-            free(_prop);
             return -1;
         }
     }
@@ -119,7 +117,7 @@ int append_rjv3_prop_to_buffer(RJ_PROP* prop, uint8_t* buf, int buflen) {
 }
 
 int append_rjv3_prop_list_to_buffer(LIST_ELEMENT* list, uint8_t* buf, int buflen) {
-    size_t _props_len = 0, _single_len = 0;
+    int _props_len = 0, _single_len = 0;
     LIST_ELEMENT* _curr;
 
     for (_curr = list; _curr; _curr = _curr->next) {
@@ -192,21 +190,25 @@ RESULT parse_rjv3_buf_to_prop_list(LIST_ELEMENT** list, uint8_t* buf, int buflen
 
     if (bare) {
         while (_read_len < buflen) {
-            if (_read_len + sizeof(RJ_PROP_HEADER2) > buflen) {
-                return FAILURE; /* Incomplete buf */
+            if (_read_len + (int)sizeof(RJ_PROP_HEADER2) > buflen) {
+                goto err; /* Incomplete buf */
             }
 
             memmove(&_tmp_prop->header2, buf + _read_len, sizeof(RJ_PROP_HEADER2));
-            _read_len += sizeof(RJ_PROP_HEADER2);
+            _read_len += (int)sizeof(RJ_PROP_HEADER2);
 
             if (memcmp(_tmp_prop->header2.magic, _magic, sizeof(_magic)) == 0) {
                 /* Valid */
                 if (rjv3_prop_length_field_ok(_tmp_prop)) {
-                    _content_len = _tmp_prop->header2.len - sizeof(RJ_PROP_HEADER2) + sizeof(_tmp_prop->header2.magic);
+                    _content_len = (int)(_tmp_prop->header2.len - sizeof(RJ_PROP_HEADER2) + sizeof(_tmp_prop->header2.magic));
                 } else {
                     uint8_t* _next_magic = find_byte_pattern(_magic, sizeof(_magic),
                                                               buf + _read_len, buflen - _read_len);
-                    _content_len = _next_magic ? (_next_magic - (buf + _read_len)) : buflen - _read_len;
+                    _content_len = _next_magic ? (int)(_next_magic - (buf + _read_len)) : buflen - _read_len;
+                }
+
+                if (_content_len < 0 || _read_len + _content_len > buflen) {
+                    goto err;
                 }
 
                 append_rjv3_prop(list,
@@ -221,25 +223,29 @@ RESULT parse_rjv3_buf_to_prop_list(LIST_ELEMENT** list, uint8_t* buf, int buflen
         }
     } else {
         while (_read_len < buflen) {
-            if (_read_len + sizeof(RJ_PROP_HEADER1) + sizeof(RJ_PROP_HEADER2) > buflen) {
-                return FAILURE; /* Incomplete buf */
+            if (_read_len + (int)(sizeof(RJ_PROP_HEADER1) + sizeof(RJ_PROP_HEADER2)) > buflen) {
+                goto err; /* Incomplete buf */
             }
 
             memmove(&_tmp_prop->header1, buf + _read_len, sizeof(RJ_PROP_HEADER1));
-            _read_len += sizeof(RJ_PROP_HEADER1);
+            _read_len += (int)sizeof(RJ_PROP_HEADER1);
             memmove(&_tmp_prop->header2, buf + _read_len, sizeof(RJ_PROP_HEADER2));
-            _read_len += sizeof(RJ_PROP_HEADER2);
+            _read_len += (int)sizeof(RJ_PROP_HEADER2);
 
             if (memcmp(_tmp_prop->header2.magic, _magic, sizeof(_magic)) == 0) {
                 /* Valid */
                 if (_tmp_prop->header1.header_type == 0x1a) {
-                    _content_len = PROP_TO_CONTENT_SIZE(_tmp_prop);
+                    _content_len = (int)PROP_TO_CONTENT_SIZE(_tmp_prop);
                 } else {
                     uint8_t* _next_magic = find_byte_pattern(_magic, sizeof(_magic),
                                                               buf + _read_len, buflen - _read_len);
-                    _content_len = _next_magic ? (_next_magic - (buf + _read_len) - sizeof(RJ_PROP_HEADER1))
+                    _content_len = _next_magic ? (int)(_next_magic - (buf + _read_len) - sizeof(RJ_PROP_HEADER1))
                                                : buflen - _read_len;
                     PR_WARN("解析数据包时发现未知 header_type: %hhu", _tmp_prop->header1.header_type);
+                }
+
+                if (_content_len < 0 || _read_len + _content_len > buflen) {
+                    goto err;
                 }
 
                 append_rjv3_prop(list,
@@ -263,6 +269,7 @@ err:
 }
 
 static void free_content(void* elem, void* unused) {
+    (void)unused;
     free(((RJ_PROP*)elem)->content);
 }
 

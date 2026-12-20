@@ -72,7 +72,7 @@ RESULT conf_parser_add_value(const char* key, const char* value) {
 	return SUCCESS;
 }
 
-RESULT conf_parser_parse_now() {
+RESULT conf_parser_parse_now(void) {
 	if (!g_conf_file) {
 		return FAILURE;
 	}
@@ -154,7 +154,7 @@ static void conf_write_one_pair(void* node, void* fp) {
 	fprintf((FILE*)fp, "%s=%s\n", TO_CONFIG_PAIR(node)->key, TO_CONFIG_PAIR(node)->value);
 }
 
-RESULT conf_parser_save_file() {
+RESULT conf_parser_save_file(void) {
 	if (!g_conf_list) {
 		return FAILURE;
 	}
@@ -175,7 +175,7 @@ static void conf_free_one_pair(void* node, void* unused) {
 	chk_free((void**)&TO_CONFIG_PAIR(node)->value);
 }
 
-void conf_parser_free() {
+void conf_parser_free(void) {
 	list_traverse(g_conf_list, conf_free_one_pair, NULL);
 	list_destroy(&g_conf_list, TRUE);
 }

@@ -20,11 +20,17 @@ done
 
 if [ -e "$APP" ]; then
   /bin/mkdir -p "$STASH_DIR"
-  /bin/mv "$APP" "$STASH_DIR/RG For Mac-$(/bin/date +%Y%m%d-%H%M%S).app"
+  stash_target="$STASH_DIR/RG For Mac-$(/bin/date +%Y%m%d-%H%M%S).app"
+  if [ -e "$stash_target" ]; then
+    stash_target="$STASH_DIR/RG For Mac-$(/bin/date +%Y%m%d-%H%M%S)-$$.app"
+  fi
+  /bin/mv "$APP" "$stash_target"
 fi
 # Only keep the newest few old builds around
 old_builds=("$STASH_DIR"/*.app(N/om))
-/bin/rm -rf "${old_builds[@]:$KEEP_OLD_BUILDS}"
+if (( ${#old_builds} > KEEP_OLD_BUILDS )); then
+  /bin/rm -rf "${old_builds[@]:$KEEP_OLD_BUILDS}"
+fi
 
 # minieap's Makefile generates deps with `cc -MM`, which refuses multiple -arch
 # flags, so build one slice per arch and glue them together with lipo.
@@ -32,15 +38,18 @@ SLICE_DIR="$(/usr/bin/mktemp -d)"
 trap '/bin/rm -rf "$SLICE_DIR"' EXIT
 slices=()
 for arch in "${ARCHS[@]}"; do
-  flags="-arch $arch -mmacosx-version-min=$MIN_MACOS"
+  cflags="-arch $arch -mmacosx-version-min=$MIN_MACOS -O2"
+  ldflags="-arch $arch -mmacosx-version-min=$MIN_MACOS"
   /usr/bin/make -C "$BASE/minieap-src" clean >/dev/null
-  /usr/bin/make -C "$BASE/minieap-src" -j"$(/usr/sbin/sysctl -n hw.ncpu)" CFLAGS="$flags" LDFLAGS="$flags"
+  /usr/bin/make -C "$BASE/minieap-src" -j"$(/usr/sbin/sysctl -n hw.ncpu)" CFLAGS="$cflags" LDFLAGS="$ldflags"
   /bin/cp "$BASE/minieap-src/minieap" "$SLICE_DIR/minieap-$arch"
   slices+=("$SLICE_DIR/minieap-$arch")
 done
+/usr/bin/make -C "$BASE/minieap-src" clean >/dev/null
 arch_args=()
 for arch in "${ARCHS[@]}"; do arch_args+=(-arch "$arch"); done
 /usr/bin/lipo -create "${slices[@]}" -output "$BASE/minieap-src/minieap"
+
 # The .icns is committed; only regenerate it (needs Pillow) when it is missing
 if [ ! -f "$SRC/RGForMac.icns" ]; then
   python3 "$SRC/make_icon.py"
@@ -51,10 +60,15 @@ fi
 /bin/cp "$BASE/minieap-src/minieap" "$APP/Contents/Resources/minieap"
 /bin/chmod +x "$APP/Contents/Resources/minieap"
 
-/usr/bin/clang "$SRC/main.m" \
+/usr/bin/clang \
+  "$SRC/main.m" \
+  "$SRC/NetworkHelper.m" \
+  "$SRC/KeychainHelper.m" \
+  "$SRC/AdminRunner.m" \
   "${arch_args[@]}" \
   -mmacosx-version-min="$MIN_MACOS" \
   -fobjc-arc \
+  -Wall -Wextra -Werror=implicit-function-declaration \
   -fmodules-cache-path="$BASE/.clang-module-cache" \
   -framework Cocoa \
   -framework Security \

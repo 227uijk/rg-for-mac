@@ -48,7 +48,8 @@ RESULT obtain_iface_mac(const char* ifname, uint8_t* adr_buf) {
 
     if_curr = ifaddrs;
     do {
-        if (strcmp(if_curr->ifa_name, ifname) == 0) {
+        if (if_curr->ifa_name != NULL && if_curr->ifa_addr != NULL
+                && strcmp(if_curr->ifa_name, ifname) == 0) {
 #ifdef __linux__
             if (if_curr->ifa_addr->sa_family == AF_PACKET) {
                 memmove(adr_buf, ((struct sockaddr_ll*)if_curr->ifa_addr)->sll_addr, 6);
@@ -74,8 +75,12 @@ RESULT obtain_iface_ip_mask(const char* ifname, LIST_ELEMENT** list) {
 
     if_curr = ifaddrs;
     do {
-        if (strcmp(if_curr->ifa_name, ifname) == 0) {
+        if (if_curr->ifa_name != NULL && if_curr->ifa_addr != NULL
+                && strcmp(if_curr->ifa_name, ifname) == 0) {
             addr = (IP_ADDR*)malloc(sizeof(IP_ADDR));
+            if (addr == NULL) {
+                continue;
+            }
             memset(addr, 0, sizeof(IP_ADDR));
             addr->family = if_curr->ifa_addr->sa_family;
             if (addr->family == AF_INET) {
@@ -327,6 +332,9 @@ RESULT obtain_iface_ipv4_gateway(const char* ifname, uint8_t* _buf) {
         char this_ifname[IFNAMSIZ + 1];
 
         rtm = (struct rt_msghdr2 *)next;
+        if (rtm->rtm_msglen == 0) {
+            break;
+        }
         sa = (struct sockaddr *)(rtm + 1);
 
         /*
@@ -341,11 +349,15 @@ RESULT obtain_iface_ipv4_gateway(const char* ifname, uint8_t* _buf) {
             continue;
 
         get_rtaddrs(rtm->rtm_addrs, sa, rti_info);
-        if ((rtm->rtm_addrs & RTA_DST)) {
+        if ((rtm->rtm_addrs & RTA_DST) && (rtm->rtm_addrs & RTA_GATEWAY)
+                && rti_info[RTAX_DST] != NULL && rti_info[RTAX_GATEWAY] != NULL
+                && rti_info[RTAX_GATEWAY]->sa_family == AF_INET) {
             struct sockaddr_in *dst_addr = (struct sockaddr_in *)rti_info[RTAX_DST],
             *this_gateway = (struct sockaddr_in *)rti_info[RTAX_GATEWAY];
 
-            if_indextoname(rtm->rtm_index, this_ifname);
+            if (if_indextoname(rtm->rtm_index, this_ifname) == NULL) {
+                continue;
+            }
 
             if (dst_addr->sin_addr.s_addr == 0 && strncmp(this_ifname, ifname, IFNAMSIZ) == 0) {
                 *(in_addr_t *)_buf = this_gateway->sin_addr.s_addr;

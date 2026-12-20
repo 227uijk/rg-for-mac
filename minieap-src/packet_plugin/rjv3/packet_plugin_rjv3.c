@@ -7,6 +7,7 @@
 #include "packet_plugin_rjv3_prop.h"
 #include "packet_plugin_rjv3_keepalive.h"
 #include "packet_plugin_rjv3.h"
+#include "eap_state_machine.h"
 #include "sched_alarm.h"
 #include "config.h"
 #include "conf_parser.h"
@@ -20,22 +21,27 @@
 #define PRIV ((rjv3_priv*)(this->priv))
 
 void rjv3_destroy(struct _packet_plugin* this) {
+    rjv3_cancel_secondary_auth(this);
+    rjv3_keepalive_reset();
     chk_free((void**)&PRIV->service_name);
     chk_free((void**)&PRIV->ver_str);
     chk_free((void**)&PRIV->dhcp_script);
     chk_free((void**)&PRIV->fake_dns1);
     chk_free((void**)&PRIV->fake_dns2);
     chk_free((void**)&PRIV->fake_serial);
-    list_destroy(&PRIV->cmd_prop_list, TRUE);
-    list_destroy(&PRIV->cmd_prop_mod_list, TRUE);
+    free_frame(&PRIV->duplicated_packet);
+    destroy_rjv3_prop_list(&PRIV->cmd_prop_list);
+    destroy_rjv3_prop_list(&PRIV->cmd_prop_mod_list);
     chk_free((void**)&this->priv);
     chk_free((void**)&this);
 }
 
 static void rjv3_reset_state(PACKET_PLUGIN* this) {
+    rjv3_cancel_secondary_auth(this);
     PRIV->dhcp_count = 0;
     PRIV->succ_count = 0;
     PRIV->last_recv_packet = NULL;
+    free_frame(&PRIV->duplicated_packet);
     rjv3_keepalive_reset();
 }
 
@@ -45,7 +51,7 @@ static RESULT append_rj_cmdline_opt(struct _packet_plugin* this, const char* opt
     // sets client version string to "RG-SU For Linux V1.0"
     int _content_len, _curr_pos;
     uint8_t _type;
-    uint8_t* _content_buf;
+    uint8_t* _content_buf = NULL;
     char* _arg = strdup(opt);
     char* _split;
 
@@ -63,13 +69,18 @@ static RESULT append_rj_cmdline_opt(struct _packet_plugin* this, const char* opt
     if (_split == NULL)
         goto malformat;
 
-    _content_len = strnlen(_split, MAX_PROP_LEN);
+    _content_len = (int)strnlen(_split, MAX_PROP_LEN * 2);
     if ((_content_len & 1) == 1) _content_len += 1;
     _content_len >>= 1;
-    _content_buf = (uint8_t*)malloc(_content_len); // divide by 2
-
-    for (_curr_pos = 0; _curr_pos < _content_len; ++_curr_pos) {
-        _content_buf[_curr_pos] = char2hex(_split + (_curr_pos << 1));
+    if (_content_len > 0) {
+        _content_buf = (uint8_t*)malloc((size_t)_content_len);
+        if (_content_buf == NULL) {
+            PR_ERRNO("无法为 --rj-option 内容分配内存空间");
+            goto fail;
+        }
+        for (_curr_pos = 0; _curr_pos < _content_len; ++_curr_pos) {
+            _content_buf[_curr_pos] = char2hex(_split + (_curr_pos << 1));
+        }
     }
 
     _split = strtok(NULL, ":");
@@ -90,6 +101,7 @@ static RESULT append_rj_cmdline_opt(struct _packet_plugin* this, const char* opt
 malformat:
     PR_ERR("--rj-option 的参数格式错误：%s", opt);
 fail:
+    free(_content_buf);
     free(_arg);
     return FAILURE;
 }
@@ -144,9 +156,11 @@ static RESULT rjv3_parse_one_opt(struct _packet_plugin* this, const char* option
             PR_WARN("心跳间隔指定为 0，这将会禁止心跳！请确认参数格式正确。");
         }
     } else if (ISOPT("eap-bcast-addr")) {
-        PRIV->bcast_addr = atoi(argument) % 2; /* 一共2个选项 */ // Do not allow CER
+        int val = atoi(argument);
+        PRIV->bcast_addr = (val >= 0 ? val : 0) % 2; /* 一共2个选项 */ // Do not allow CER
     } else if (ISOPT("dhcp-type")) {
-        PRIV->dhcp_type = atoi(argument) % 4;
+        int val = atoi(argument);
+        PRIV->dhcp_type = (val >= 0 ? val : 0) % 4;
     } else if (ISOPT("dhcp-script")) {
         COPY_N_ARG_TO(PRIV->dhcp_script, MAX_PATH);
     } else if (ISOPT("rj-option")) {
@@ -234,10 +248,15 @@ static RESULT rjv3_process_success(struct _packet_plugin* this, ETH_EAP_FRAME* f
                 free_frame(&PRIV->duplicated_packet);
             }
             PRIV->duplicated_packet = frame_duplicate(frame);
-            system(PRIV->dhcp_script);
+            int force_dhcp = eap_state_machine_consume_force_dhcp();
+            rjv3_run_dhcp_script(this, force_dhcp);
 
-            /* Try right after the script ends */
-            rjv3_start_secondary_auth(this);
+            /* Defer .online until the 2nd auth succeeds and launch the 2nd auth
+             * via a short alarm after switch_to_state(EAP_STATE_SUCCESS) finishes,
+             * so the outer transition cannot clobber START_SENT or its watchdog.
+             */
+            eap_state_machine_defer_online();
+            rjv3_schedule_secondary_auth(this, force_dhcp ? 3 : 2);
 
             /* Do not try to parse the server messages in this packet.
              * It's meaningless and spamming.
@@ -248,17 +267,23 @@ static RESULT rjv3_process_success(struct _packet_plugin* this, ETH_EAP_FRAME* f
             rjv3_reset_state(this);
             PR_INFO("二次认证成功");
         }
-    } else if (PRIV->dhcp_type == DHCP_AFTER_AUTH) {
-        /* Run script after one-pass authentication finishes */
-        system(PRIV->dhcp_script);
+    } else if (PRIV->dhcp_type == DHCP_AFTER_AUTH && PRIV->succ_count == 1) {
+        /* Run script after one-pass authentication finishes. Only for the
+         * first success since start or the last failure so a server-initiated
+         * re-auth of an active session does not tear down a working lease.
+         */
+        int force_dhcp = eap_state_machine_consume_force_dhcp();
+        rjv3_run_dhcp_script(this, force_dhcp);
     }
 
     if (IS_FAIL(rjv3_process_result_prop(frame))) {
         return FAILURE;
     }
 
-    PR_INFO("正定时发送 Keep-Alive 报文以保持在线……");
-    schedule_alarm(1, rjv3_send_keepalive_timed, this);
+    if (PRIV->heartbeat_interval > 0) {
+        PR_INFO("正定时发送 Keep-Alive 报文以保持在线……");
+        rjv3_keepalive_start(this);
+    }
     return SUCCESS;
 }
 
@@ -345,13 +370,14 @@ void rjv3_save_config(struct _packet_plugin* this) {
     conf_parser_add_value("max-dhcp-count", my_itoa(PRIV->max_dhcp_count, itoa_buf, 10));
 }
 
-static void packet_plugin_rjv3_print_banner() {
+static void packet_plugin_rjv3_print_banner(struct _packet_plugin* this) {
+    (void)this;
     PR_INFO("\nRJv3 for MiniEAP " VERSION "\n"
             "V3 校验算法来自 hyrathb@GitHub\n"
             "Hamster Tian, 2016\n\n");
 }
 
-PACKET_PLUGIN* packet_plugin_rjv3_new() {
+PACKET_PLUGIN* packet_plugin_rjv3_new(void) {
     PACKET_PLUGIN* this = (PACKET_PLUGIN*)malloc(sizeof(PACKET_PLUGIN));
     if (this == NULL) {
         PR_ERRNO("RJv3 插件主结构内存分配失败");

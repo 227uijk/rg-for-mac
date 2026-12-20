@@ -1,6 +1,8 @@
 #ifndef _MINIEAP_CONF_PARSER_H
 #define _MINIEAP_CONF_PARSER_H
 
+#include "minieap_common.h"
+
 typedef struct _config_pair {
 	char* key;
 	char* value;
@@ -14,7 +16,7 @@ void conf_parser_set_file_path(const char* path);
 /*
  * Parse the specific file into a dictionary (represented as an internal linked list)
  */
-RESULT conf_parser_parse_now();
+RESULT conf_parser_parse_now(void);
 
 /*
  * Insert a new pair into dictionary. Do not check if the key exists
@@ -42,11 +44,11 @@ void conf_parser_traverse(void (*func)(CONFIG_PAIR*, void* user), void* user);
 /*
  * Save the dictionary to the specificed file.
  */
-RESULT conf_parser_save_file();
+RESULT conf_parser_save_file(void);
 
 /*
  * Free the internal dictionary.
  */
-void conf_parser_free();
+void conf_parser_free(void);
 
 #endif

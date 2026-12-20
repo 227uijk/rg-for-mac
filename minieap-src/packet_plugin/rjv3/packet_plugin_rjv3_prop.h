@@ -42,7 +42,7 @@ RJ_PROP* find_rjv3_prop(LIST_ELEMENT* list, uint8_t type);
 /*
  * Default header_type = 0x1a
  */
-RJ_PROP* new_rjv3_prop();
+RJ_PROP* new_rjv3_prop(void);
 
 /*
  * Appending

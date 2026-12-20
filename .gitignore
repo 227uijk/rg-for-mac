@@ -14,4 +14,7 @@ minieap
 *.d
 *.d-e
 minieap-src/tests/test_pid_lock
+minieap-src/tests/test_sched_alarm
+minieap-src/tests/test_rjv3_and_utils
+RGForMacApp/tests/test_app_helpers
 RG For Mac.app/
