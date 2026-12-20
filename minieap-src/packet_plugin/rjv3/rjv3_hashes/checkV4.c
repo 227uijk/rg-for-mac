@@ -998,9 +998,16 @@ unsigned char *computeV4(const unsigned char *src, int len)
 {
     static unsigned char buf[0x100];
     static unsigned char s[20];
-    memcpy(s, src, 16);
+    memset(s, 0, sizeof(s));
+    if (src != NULL && len > 0) {
+        size_t copy_len = (size_t)len < 16 ? (size_t)len : 16;
+        memcpy(s, src, copy_len);
+    }
 
-    unsigned char wtmp[160];
+    // case 0 formats signed chars with %02x, sign-extending bytes >= 0x80 to 8 hex
+    // chars (matching official Ruijie clients before truncating to wpos = 0x60):
+    // 32 + 8*8 + 32 + 8*8 + 1 = 193 bytes worst-case, which overflowed wtmp[160].
+    unsigned char wtmp[256];
     int wpos = 0;
     int i;
 
@@ -1015,19 +1022,21 @@ unsigned char *computeV4(const unsigned char *src, int len)
             rhash_md5_init(&mctx);
             rhash_md5_update(&mctx, array, 0x71c);
             rhash_md5_final(&mctx, mtmp);
-            char tbuf[10];
+            char tbuf[16];
             for (i=0; i<16; ++i)
             {
-                sprintf((char*)wtmp + wpos, "%02x", mtmp[i]);
+                snprintf((char*)wtmp + wpos, sizeof(wtmp) - (size_t)wpos, "%02x", mtmp[i]);
                 wpos += 2;
             }
 
 
             for (i=0; i<8; ++i)
             {
-                sprintf(tbuf, "%02x", (signed char)(s[2*i]));
-                strcpy((char*)wtmp + wpos, tbuf);
-                wpos += strlen(tbuf);
+                int n = snprintf(tbuf, sizeof(tbuf), "%02x", (unsigned int)(int)(signed char)(s[2*i]));
+                if (n > 0 && wpos + n < (int)sizeof(wtmp)) {
+                    memcpy((char*)wtmp + wpos, tbuf, (size_t)n + 1);
+                    wpos += n;
+                }
             }
 
             rhash_md5_init(&mctx);
@@ -1035,14 +1044,16 @@ unsigned char *computeV4(const unsigned char *src, int len)
             rhash_md5_final(&mctx, mtmp);
             for (i=0; i<16; ++i)
             {
-                sprintf((char*)wtmp + wpos, "%02x", mtmp[i]);
+                snprintf((char*)wtmp + wpos, sizeof(wtmp) - (size_t)wpos, "%02x", mtmp[i]);
                 wpos += 2;
             }
             for (i=0; i<8; ++i)
             {
-                sprintf(tbuf, "%02x", (signed char)(s[2*i+1]));
-                strcpy((char*)wtmp + wpos, tbuf);
-                wpos += strlen(tbuf);
+                int n = snprintf(tbuf, sizeof(tbuf), "%02x", (unsigned int)(int)(signed char)(s[2*i+1]));
+                if (n > 0 && wpos + n < (int)sizeof(wtmp)) {
+                    memcpy((char*)wtmp + wpos, tbuf, (size_t)n + 1);
+                    wpos += n;
+                }
             }
             wpos = 0x60;
             break;
@@ -1161,17 +1172,17 @@ char *computePwd(const unsigned char *md5, const char* username, const char* pas
 {
     static char buf[20];
 
-    unsigned char tmp[40];
-    int tmp_len=0;
-    tmp_len = strlen(username);
-    strcpy((char*)tmp, username);
+    unsigned char tmp[128];
+    size_t tmp_len = strnlen(username, sizeof(tmp) - 16);
+    memcpy(tmp, username, tmp_len);
     memcpy(tmp + tmp_len, md5, 16);
     tmp_len += 16;
 
-    memcpy(buf, ComputeHash(tmp, tmp_len), 16);
+    memcpy(buf, ComputeHash(tmp, (UINT4)tmp_len), 16);
 
     memset(tmp, 0, 16);
-    strcpy((char*)tmp, password);
+    size_t pwd_len = strnlen(password, 16);
+    memcpy(tmp, password, pwd_len);
 
     int i;
     for (i=0; i<16; ++i)

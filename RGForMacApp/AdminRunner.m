@@ -133,6 +133,22 @@
     return lstat(fsPath, &info) != 0;
 }
 
++ (NSString *)decodeLogLineData:(NSData *)lineData {
+    if (lineData.length == 0) {
+        return nil;
+    }
+    NSString *line = [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding];
+    if (line) {
+        return line;
+    }
+    NSStringEncoding gbk = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+    line = [[NSString alloc] initWithData:lineData encoding:gbk];
+    if (line) {
+        return line;
+    }
+    return [[NSString alloc] initWithData:lineData encoding:NSISOLatin1StringEncoding];
+}
+
 + (NSString *)lastLoggedProblemInFile:(NSString *)logFilePath {
     NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:logFilePath];
     if (!handle) {
@@ -146,27 +162,35 @@
     if (data.length == 0) {
         return nil;
     }
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!text) {
-        // The 16KB tail window may have sliced a UTF-8 sequence at its leading boundary:
-        // drop up to 3 leading continuation bytes before falling back to Latin-1.
-        const uint8_t *bytes = (const uint8_t *)data.bytes;
-        NSUInteger skip = 0;
-        while (skip < data.length && skip < 4 && (bytes[skip] & 0xC0) == 0x80) {
-            skip++;
+
+    // Split raw bytes by '\n' and decode each line independently so legacy GBK
+    // bytes earlier in the file never force valid UTF-8 lines into Latin-1 mojibake.
+    // Stop at the latest run separator ("========================") so errors from
+    // an older run are never shown for a crash in the current run.
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger end = data.length;
+    while (end > 0) {
+        while (end > 0 && (bytes[end - 1] == '\n' || bytes[end - 1] == '\r')) {
+            end--;
         }
-        if (skip > 0 && skip < data.length) {
-            NSData *aligned = [data subdataWithRange:NSMakeRange(skip, data.length - skip)];
-            text = [[NSString alloc] initWithData:aligned encoding:NSUTF8StringEncoding];
+        if (end == 0) {
+            break;
         }
-        if (!text) {
-            text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+        NSUInteger start = end;
+        while (start > 0 && bytes[start - 1] != '\n') {
+            start--;
         }
-        if (!text) {
-            return nil;
+        NSData *lineData = [NSData dataWithBytesNoCopy:(void *)(bytes + start)
+                                                length:(end - start)
+                                          freeWhenDone:NO];
+        NSString *line = [self decodeLogLineData:lineData];
+        end = start;
+        if (!line.length) {
+            continue;
         }
-    }
-    for (NSString *line in [[text componentsSeparatedByString:@"\n"] reverseObjectEnumerator]) {
+        if ([line containsString:@"========================"]) {
+            break;
+        }
         NSRange tag = [line rangeOfString:@"][E]"];
         if (tag.location == NSNotFound) {
             tag = [line rangeOfString:@"][W]"];

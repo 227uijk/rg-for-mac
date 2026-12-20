@@ -57,7 +57,7 @@ test:
 	./tests/test_pid_lock
 	$(CC) -Wall -Wextra -Iinclude -o tests/test_sched_alarm tests/test_sched_alarm.c util/sched_alarm.c util/linkedlist.c
 	./tests/test_sched_alarm
-	$(CC) -Wall -Wextra $(if $(filter true,$(ENABLE_ICONV)),-DENABLE_ICONV,) -Iinclude -Ipacket_plugin/rjv3 -o tests/test_rjv3_and_utils tests/test_rjv3_and_utils.c util/misc.c util/linkedlist.c util/packet_util.c packet_plugin/rjv3/packet_plugin_rjv3_prop.c $(if $(filter true,$(ENABLE_ICONV)),$(if $(filter true,$(LIBICONV_STANDALONE)),-liconv,),)
+	$(CC) -Wall -Wextra -fstack-protector-strong $(if $(filter true,$(ENABLE_ICONV)),-DENABLE_ICONV,) -Iinclude -Ipacket_plugin/rjv3 -Ipacket_plugin/rjv3/rjv3_hashes -o tests/test_rjv3_and_utils tests/test_rjv3_and_utils.c util/misc.c util/linkedlist.c util/packet_util.c md5.c packet_plugin/rjv3/packet_plugin_rjv3_prop.c packet_plugin/rjv3/rjv3_hashes/byte_order.c packet_plugin/rjv3/rjv3_hashes/checkV4.c packet_plugin/rjv3/rjv3_hashes/rjmd5.c packet_plugin/rjv3/rjv3_hashes/rjripemd128.c packet_plugin/rjv3/rjv3_hashes/rjsha1.c packet_plugin/rjv3/rjv3_hashes/rjtiger.c packet_plugin/rjv3/rjv3_hashes/rjtiger_sbox.c packet_plugin/rjv3/rjv3_hashes/rjwhirlpool.c packet_plugin/rjv3/rjv3_hashes/rjwhirlpool_sbox.c $(if $(filter true,$(ENABLE_ICONV)),$(if $(filter true,$(LIBICONV_STANDALONE)),-liconv,),)
 	./tests/test_rjv3_and_utils
 
 define my-dir

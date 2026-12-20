@@ -103,15 +103,31 @@ static void testPasswordAndPathSafety(void) {
     unlink(reqPath.fileSystemRepresentation);
     assert([AdminRunner waitForFileRemovalAtPath:reqPath timeout:0.2]);
 
-    // Log parsing picks the latest [E]/[W] line and tolerates UTF-8 Chinese messages
+    // Log parsing picks the latest [E]/[W] line from the CURRENT run even when
+    // earlier lines contain legacy raw GBK bytes, and stops at the run separator.
     NSString *logPath = [tmpDir stringByAppendingPathComponent:@"sample.log"];
-    NSString *logContent = @"[2026/12/17 12:00:00][I] 正在查找认证服务器\n"
-                            "[2026/12/17 12:00:05][W] 认证失败 1 次，稍后重试\n"
-                            "[2026/12/17 12:00:30][E] 账号或密码错误，请核对后重试\n"
-                            "[2026/12/17 12:00:30][I] MiniEAP 已退出\n";
-    assert([logContent writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSMutableData *mixedLog = [NSMutableData data];
+    const uint8_t legacyGbkLine[] = {
+        '[', '2', '0', '2', '6', '/', '1', '1', '/', '1', '4', ']', '[', 'I', ']', ' ',
+        0xd3, 0xd0, 0xcf, 0xdf, '1', 'x', 0xc9, 0xcf, 0xcd, 0xf8, '\n' // "有线1x上网" in GBK
+    };
+    [mixedLog appendBytes:legacyGbkLine length:sizeof(legacyGbkLine)];
+    NSString *oldRunErr = @"[2026/12/02 22:43:35][E] 发送 EAPoL-Logoff 包时出现错误\n"
+                           "[2026/12/20 19:17:44][I] ========================\n"
+                           "[2026/12/20 19:17:44][I] MiniEAP 0.93已启动\n"
+                           "[2026/12/20 19:17:46][E] 账号或密码错误，请核对后重试\n";
+    [mixedLog appendData:[oldRunErr dataUsingEncoding:NSUTF8StringEncoding]];
+    assert([mixedLog writeToFile:logPath atomically:YES]);
     NSString *problem = [AdminRunner lastLoggedProblemInFile:logPath];
     assert([problem isEqualToString:@"账号或密码错误，请核对后重试"]);
+
+    // If the latest run had no [E]/[W] lines (e.g. abrupt crash), do not surface
+    // a stale error from a prior run before the separator.
+    NSString *cleanNewRun = @"[2026/12/20 19:18:00][I] ========================\n"
+                             "[2026/12/20 19:18:00][I] MiniEAP 0.93已启动\n";
+    [mixedLog appendData:[cleanNewRun dataUsingEncoding:NSUTF8StringEncoding]];
+    assert([mixedLog writeToFile:logPath atomically:YES]);
+    assert([AdminRunner lastLoggedProblemInFile:logPath] == nil);
 
     // App timeline log appending
     NSString *appLogPath = [tmpDir stringByAppendingPathComponent:@"app.log"];

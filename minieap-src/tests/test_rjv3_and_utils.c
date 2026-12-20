@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "checkV4.h"
 #include "linkedlist.h"
 #include "logging.h"
 #include "misc.h"
@@ -97,10 +98,41 @@ static void test_rjv3_malformed_parse(void) {
     destroy_rjv3_prop_list(&parsed);
 }
 
+static void test_checkV4_and_computePwd_no_overflow(void) {
+    // All 16 bytes >= 0x80 with ((signed char)s[0] + (signed char)s[3]) == -6,
+    // which maps to (2^32 - 6) % 5 == 0 -> case 0 worst-case 193-byte write into wtmp.
+    uint8_t worst_case_case0[16] = {
+        0xfe, 0xff, 0xff, 0xfc, 0xff, 0x80, 0x90, 0xa0,
+        0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0xfe, 0xfd, 0x81
+    };
+    assert((((uint32_t)((signed char)worst_case_case0[0] + (signed char)worst_case_case0[3])) % 5u) == 0u);
+    unsigned char *v4 = computeV4(worst_case_case0, 16);
+    assert(v4 != NULL);
+    for (int i = 0; i < 128; i++) {
+        unsigned char c = v4[i];
+        assert((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+
+    // Exercise all 5 check types (0..4)
+    for (int t = 0; t < 5; t++) {
+        uint8_t seed[16] = {0};
+        seed[0] = (uint8_t)t;
+        unsigned char *res = computeV4(seed, 16);
+        assert(res != NULL);
+    }
+
+    // Long username and password must not overflow computePwd's stack buffer
+    const char *long_user = "student_account_with_a_very_long_name_exceeding_40_bytes_1234";
+    const char *long_pass = "password_that_is_also_longer_than_40_bytes_to_test_bounds_123";
+    char *pwd_hash = computePwd(worst_case_case0, long_user, long_pass);
+    assert(pwd_hash != NULL);
+}
+
 int main(void) {
     test_my_itoa();
     test_gbk2utf8();
     test_rjv3_prop_modify_and_serialize();
     test_rjv3_malformed_parse();
+    test_checkV4_and_computePwd_no_overflow();
     return 0;
 }
