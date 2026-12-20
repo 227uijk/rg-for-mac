@@ -239,16 +239,16 @@ int main(int argc, char* argv[]) {
 
     // macOS's "do shell script ... with administrator privileges" (what the
     // menu bar app uses to launch and later stop us) spawns its child with
-    // SIGHUP/SIGINT/SIGTERM already blocked in the inherited signal mask.
-    // signal() only sets the handler/disposition - it does not touch that
-    // mask, so without this, none of these signals are ever delivered here
-    // no matter what handler is installed, and only SIGKILL ever gets us:
-    // no clean shutdown, no EAPOL-Logoff, no "MiniEAP 已退出" in the log.
+    // SIGHUP/SIGINT/SIGTERM/SIGALRM blocked in the inherited thread signal mask.
+    // sigaction() only sets the disposition - it does not touch that mask, so
+    // without unblocking them here, none of these signals (including alarm()
+    // timers for control-file polling, watchdogs, and retries) ever deliver.
     sigset_t _unblock_set;
     sigemptyset(&_unblock_set);
     sigaddset(&_unblock_set, SIGHUP);
     sigaddset(&_unblock_set, SIGINT);
     sigaddset(&_unblock_set, SIGTERM);
+    sigaddset(&_unblock_set, SIGALRM);
     sigprocmask(SIG_UNBLOCK, &_unblock_set, NULL);
 
     install_signal_handler(SIGHUP);

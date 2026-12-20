@@ -48,7 +48,23 @@ static void wait_until(volatile sig_atomic_t *flag, int target, int max_secs) {
     }
 }
 
+static volatile sig_atomic_t g_repeat_count = 0;
+
+static void on_repeat(void *user) {
+    (void)user;
+    g_repeat_count++;
+    if (g_repeat_count < 3) {
+        schedule_alarm(1, on_repeat, NULL);
+    }
+}
+
 int main(void) {
+    // Test 0: sched_alarm_init() must unblock a pre-blocked SIGALRM (matching
+    // macOS osascript "with administrator privileges" inherited signal mask).
+    sigset_t pre_block;
+    sigemptyset(&pre_block);
+    sigaddset(&pre_block, SIGALRM);
+    assert(sigprocmask(SIG_BLOCK, &pre_block, NULL) == 0);
     assert(sched_alarm_init() == SUCCESS);
 
     // Test 1: Same-tick callback cancelling a peer alarm must prevent the peer from firing.
@@ -86,6 +102,13 @@ int main(void) {
     int drop_id = schedule_alarm(10, on_cancelled, NULL);
     assert(drop_id > 0);
     unschedule_alarm(drop_id);
+    assert(alarm(0) == 0);
+
+    // Test 4: Self-rescheduling 1s alarm (like poll_control_requests) keeps firing cleanly.
+    g_repeat_count = 0;
+    assert(schedule_alarm(1, on_repeat, NULL) > 0);
+    wait_until(&g_repeat_count, 3, 6);
+    assert(g_repeat_count == 3);
     assert(alarm(0) == 0);
 
     sched_alarm_destroy();

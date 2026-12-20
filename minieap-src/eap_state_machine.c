@@ -503,6 +503,34 @@ static void wait_monotonic_interruptible(int seconds) {
     }
 }
 
+static void dispatch_pending_events(void) {
+    if (g_reauth_requested) {
+        int renew_dhcp = g_reauth_dhcp_requested ? 1 : 0;
+        g_reauth_dhcp_requested = 0;
+        g_reauth_requested = 0;
+        perform_reauth(renew_dhcp);
+    }
+    if (g_restart_requested) {
+        g_restart_requested = 0;
+        perform_restart_auth();
+    }
+    if (g_watchdog_requested) {
+        g_watchdog_requested = 0;
+        if (PRIV->state != EAP_STATE_SUCCESS && PRIV->state != EAP_STATE_FAILURE
+                && PRIV->state != EAP_STATE_UNKNOWN) {
+            switch_to_state(PRIV->state, PRIV->last_recv_frame);
+            reset_state_watchdog();
+        }
+    }
+    if (g_pending_cb != NULL) {
+        void (*cb)(void*) = g_pending_cb;
+        void* arg = g_pending_cb_arg;
+        g_pending_cb = NULL;
+        g_pending_cb_arg = NULL;
+        cb(arg);
+    }
+}
+
 /*
  * The transition functions
  *
@@ -538,6 +566,13 @@ static RESULT trans_to_preparing(ETH_EAP_FRAME* frame) {
     }
     RESULT ret = switch_to_state(EAP_STATE_START_SENT, frame);
     while (!g_stop_requested) {
+        dispatch_pending_events();
+        if (g_stop_requested) {
+            if (g_stop_from_control_file) {
+                PR_INFO("收到停止请求，正在退出……");
+            }
+            break;
+        }
         RESULT cap_ret = _if_impl->start_capture(_if_impl); // Returns on breakloop or error
         if (g_stop_requested) {
             if (g_stop_from_control_file) {
@@ -545,37 +580,8 @@ static RESULT trans_to_preparing(ETH_EAP_FRAME* frame) {
             }
             break;
         }
-        int handled = 0;
-        if (g_reauth_requested) {
-            int renew_dhcp = g_reauth_dhcp_requested ? 1 : 0;
-            g_reauth_dhcp_requested = 0;
-            g_reauth_requested = 0;
-            perform_reauth(renew_dhcp);
-            handled = 1;
-        }
-        if (g_restart_requested) {
-            g_restart_requested = 0;
-            perform_restart_auth();
-            handled = 1;
-        }
-        if (g_watchdog_requested) {
-            g_watchdog_requested = 0;
-            if (PRIV->state != EAP_STATE_SUCCESS && PRIV->state != EAP_STATE_FAILURE
-                    && PRIV->state != EAP_STATE_UNKNOWN) {
-                switch_to_state(PRIV->state, PRIV->last_recv_frame);
-                reset_state_watchdog();
-            }
-            handled = 1;
-        }
-        if (g_pending_cb != NULL) {
-            void (*cb)(void*) = g_pending_cb;
-            void* arg = g_pending_cb_arg;
-            g_pending_cb = NULL;
-            g_pending_cb_arg = NULL;
-            cb(arg);
-            handled = 1;
-        }
-        if (IS_FAIL(cap_ret) || !handled) {
+        dispatch_pending_events();
+        if (IS_FAIL(cap_ret)) {
             break;
         }
     }
