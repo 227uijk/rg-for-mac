@@ -51,8 +51,6 @@ GUI 进程本身不需要 root；真正收发以太网帧、需要裸抓包权�
    ```
    会在上一级目录生成 `RG For Mac.app`（arm64 + x86_64 通用二进制，macOS 12 及以上，Intel 和 Apple Silicon 的 Mac 都能用）。旧版本会挪到 `.build-trash/`，只保留最近 3 个。
 
-   不想自己编译的话，GitHub Actions 每次推送都会构建一份，可以在 Actions 页面下载 `RG-For-Mac.zip`。
-
    这个 App 是 ad-hoc 签名（没有 Apple Developer 证书，也没做公证），第一次打开会被 Gatekeeper 拦下，提示"无法验证开发者"或者"已损坏，无法打开"。在 App 上右键选"打开"（而不是双击），或者去"系统设置 → 隐私与安全性"里找到提示、点"仍要打开"即可，只需要放行一次。
 
 2. 打开 App，菜单栏会出现一个 "RG" 图标。点"连接"，第一次会弹窗让你输入校园网账号密码（保存进 macOS 钥匙串，之后不用再输）。
