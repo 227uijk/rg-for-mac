@@ -123,6 +123,11 @@ int main(void) {
     assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == TRUE);
     assert(access(req_path, F_OK) != 0);
     assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == FALSE);
+    assert(pid_lock_write_request(PID_LOCK_REQUEST_REAUTH_DHCP) == SUCCESS);
+    assert(pid_lock_request_pending(PID_LOCK_REQUEST_REAUTH_DHCP) == TRUE);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_REAUTH) == FALSE);
+    assert(pid_lock_take_request(PID_LOCK_REQUEST_REAUTH_DHCP) == TRUE);
+    assert(pid_lock_request_pending(PID_LOCK_REQUEST_REAUTH_DHCP) == FALSE);
     assert(symlink(req_pid, req_path) == 0);
     assert(pid_lock_request_pending(PID_LOCK_REQUEST_STOP) == FALSE);
     assert(pid_lock_take_request(PID_LOCK_REQUEST_STOP) == FALSE); // Not a regular file

@@ -108,7 +108,16 @@ void eap_state_machine_send_logoff(void);
  */
 void eap_state_machine_request_stop(int from_control_file);
 void eap_state_machine_request_reauth(void);
+void eap_state_machine_request_reauth_dhcp(void);
 void eap_state_machine_post_callback(void (*cb)(void*), void* arg);
+
+/*
+ * Used by double-auth plugins (e.g. rjv3 -d 1) so the 1st EAP-Success does not
+ * write ".online" prematurely, and so a repair re-auth can request a one-shot
+ * forced DHCP renewal without mutating process environ across threads.
+ */
+void eap_state_machine_defer_online(void);
+int eap_state_machine_consume_force_dhcp(void);
 
 #endif
 

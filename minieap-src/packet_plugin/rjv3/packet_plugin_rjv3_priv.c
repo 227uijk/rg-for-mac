@@ -11,6 +11,7 @@
 #include "packet_util.h"
 #include "misc.h"
 #include "eap_state_machine.h"
+#include "pid_lock.h"
 #include "sched_alarm.h"
 #include "rjcrc16.h"
 #include "rjencode.h"
@@ -200,6 +201,22 @@ close_return:
 
 #define PRIV ((rjv3_priv*)(this->priv))
 
+static IP_ADDR* find_usable_ipv4(LIST_ELEMENT* list) {
+    for (LIST_ELEMENT* cur = list; cur != NULL; cur = cur->next) {
+        IP_ADDR* addr = (IP_ADDR*)cur->content;
+        if (addr == NULL || addr->family != AF_INET) {
+            continue;
+        }
+        // Ignore macOS/RFC 3927 link-local addresses (169.254.0.0/16) so double-auth
+        // waits for a real DHCP lease instead of mistaking a self-assigned IP for one.
+        if (addr->ip[0] == 169 && addr->ip[1] == 254) {
+            continue;
+        }
+        return addr;
+    }
+    return NULL;
+}
+
 static RESULT rjv3_get_dhcp_lease(struct _packet_plugin* this, DHCP_LEASE* lease) {
     IF_IMPL* _if = get_if_impl();
     if (_if == NULL) return FAILURE;
@@ -213,7 +230,7 @@ static RESULT rjv3_get_dhcp_lease(struct _packet_plugin* this, DHCP_LEASE* lease
     LIST_ELEMENT* _ip_list = NULL;
     IP_ADDR* _ipv4 = NULL;
     if (IS_FAIL(obtain_iface_ip_mask(_ifname, &_ip_list))
-            || (_ipv4 = find_ip_with_family(_ip_list, AF_INET)) == NULL) {
+            || (_ipv4 = find_usable_ipv4(_ip_list)) == NULL) {
 
         PR_ERR("IPv4 地址获取错误");
         goto fail;
@@ -401,7 +418,11 @@ RESULT rjv3_append_priv(struct _packet_plugin* this, ETH_EAP_FRAME* frame) {
 
     rjv3_apply_bcast_addr(this, frame);
     if (frame->header->eapol_hdr.type[0] == EAPOL_LOGOFF) {
-        rjv3_keepalive_stop();
+        rjv3_cancel_secondary_auth(this);
+        PRIV->dhcp_count = 0;
+        PRIV->succ_count = 0;
+        free_frame(&PRIV->duplicated_packet);
+        rjv3_keepalive_reset();
     }
     rjv3_append_priv_header(this, frame);
 
@@ -520,12 +541,45 @@ RESULT rjv3_process_result_prop(ETH_EAP_FRAME* frame) {
 }
 
 static void rjv3_schedule_secondary_auth_cb(void* vthis) {
+    PACKET_PLUGIN* this = (PACKET_PLUGIN*)vthis;
+    if (this != NULL && this->priv != NULL) {
+        PRIV->secondary_auth_alarm_id = 0;
+    }
     eap_state_machine_post_callback(rjv3_start_secondary_auth, vthis);
+}
+
+void rjv3_schedule_secondary_auth(struct _packet_plugin* this, int delay_secs) {
+    rjv3_cancel_secondary_auth(this);
+    PRIV->secondary_auth_alarm_id = schedule_alarm(delay_secs, rjv3_schedule_secondary_auth_cb, this);
+}
+
+void rjv3_cancel_secondary_auth(struct _packet_plugin* this) {
+    if (PRIV->secondary_auth_alarm_id > 0) {
+        unschedule_alarm(PRIV->secondary_auth_alarm_id);
+        PRIV->secondary_auth_alarm_id = 0;
+    }
+}
+
+void rjv3_run_dhcp_script(struct _packet_plugin* this, int force_dhcp) {
+    if (PRIV->dhcp_script == NULL || PRIV->dhcp_script[0] == '\0') {
+        return;
+    }
+    char cmd[MAX_PATH + 64];
+    int n = snprintf(cmd, sizeof(cmd), "export MINIEAP_FORCE_DHCP=%d; %s",
+                     force_dhcp ? 1 : 0, PRIV->dhcp_script);
+    if (n > 0 && (size_t)n < sizeof(cmd)) {
+        int rc = system(cmd);
+        (void)rc;
+    }
 }
 
 void rjv3_start_secondary_auth(void* vthis) {
     PACKET_PLUGIN* this = (PACKET_PLUGIN*)vthis;
     DHCP_LEASE _tmp_dhcp_lease = {0};
+
+    if (this == NULL || this->priv == NULL || PRIV->duplicated_packet == NULL) {
+        return;
+    }
 
     /* Try to fill out lease info to determine whether DHCP finished.
      * The addresses in lease info are not used here.
@@ -535,13 +589,16 @@ void rjv3_start_secondary_auth(void* vthis) {
         if (PRIV->dhcp_count > PRIV->max_dhcp_count) {
             rjv3_process_result_prop(PRIV->duplicated_packet); // Loads of texts
             free_frame(&PRIV->duplicated_packet); // Duplicated in process_success
+            PRIV->dhcp_count = 0;
+            PRIV->succ_count = 0;
             if (PRIV->heartbeat_interval > 0) {
                 rjv3_keepalive_start(this);
             }
+            pid_lock_mark_online();
             PR_ERR("无法获取 IPv4 地址等信息，将不会进行第二次认证而直接开始心跳");
         } else {
             PR_WARN("DHCP 可能尚未完成，将继续等待……");
-            schedule_alarm(5, rjv3_schedule_secondary_auth_cb, this);
+            rjv3_schedule_secondary_auth(this, 5);
         }
         return;
     } else {

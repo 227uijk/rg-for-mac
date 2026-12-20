@@ -64,6 +64,79 @@ static void testLinkLocalAndBestInterface(void) {
 
     // Empty list returns nil safely
     assert([NetworkHelper bestEthernetInterfaceFromList:@[] preferred:@"auto"] == nil);
+
+    // Virtual interface & SCDynamicStore proxy-noise filtering
+    assert([NetworkHelper isVirtualOrIgnoredInterface:@"utun8"]);
+    assert([NetworkHelper isVirtualOrIgnoredInterface:@"awdl0"]);
+    assert([NetworkHelper isVirtualOrIgnoredInterface:@"llw0"]);
+    assert([NetworkHelper isVirtualOrIgnoredInterface:@"bridge0"]);
+    assert([NetworkHelper isVirtualOrIgnoredInterface:@"lo0"]);
+    assert([NetworkHelper isVirtualOrIgnoredInterface:@""]);
+    assert([NetworkHelper isVirtualOrIgnoredInterface:nil]);
+    assert(![NetworkHelper isVirtualOrIgnoredInterface:@"en0"]);
+    assert(![NetworkHelper isVirtualOrIgnoredInterface:@"en6"]);
+
+    NSArray<NSString *> *virtualOnlyKeys = @[
+        @"State:/Network/Interface/utun8/IPv4",
+        @"State:/Network/Interface/utun8/Link",
+        @"State:/Network/Interface/awdl0/Link"
+    ];
+    assert(![NetworkHelper dynamicStoreKeysContainPhysicalChange:virtualOnlyKeys]);
+    NSArray<NSString *> *mixedKeys = @[
+        @"State:/Network/Interface/utun8/IPv4",
+        @"State:/Network/Interface/en6/Link"
+    ];
+    assert([NetworkHelper dynamicStoreKeysContainPhysicalChange:mixedKeys]);
+    assert([NetworkHelper dynamicStoreKeysContainPhysicalChange:@[@"State:/Network/Global/IPv4"]]);
+    assert([NetworkHelper dynamicStoreKeysContainPhysicalChange:@[@"State:/Network/Interface"]]);
+    assert([NetworkHelper dynamicStoreKeysContainPhysicalChange:nil]);
+
+    // DNS-over-TCP reply semantic validation (rejects captive-portal junk)
+    const uint8_t validReply[] = {
+        0x00, 0x20, // length = 32 (>= 12)
+        0x52, 0x47, // txID = 0x5247
+        0x81, 0x80, // QR=1, RCODE=0
+        0x00, 0x01, // QDCOUNT=1
+        0x00, 0x0d, // ANCOUNT=13
+        0x00, 0x00, // NSCOUNT=0
+        0x00, 0x00  // ARCOUNT=0
+    };
+    assert([NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:validReply length:sizeof(validReply)]
+                                    expectedTxID:0x5247]);
+    // Wrong txID
+    assert(![NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:validReply length:sizeof(validReply)]
+                                     expectedTxID:0x1234]);
+    // Query flag (QR=0) instead of response
+    uint8_t badQR[sizeof(validReply)];
+    memcpy(badQR, validReply, sizeof(validReply));
+    badQR[4] = 0x01;
+    assert(![NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:badQR length:sizeof(badQR)]
+                                     expectedTxID:0x5247]);
+    // Error RCODE (SERVFAIL = 2)
+    uint8_t badRcode[sizeof(validReply)];
+    memcpy(badRcode, validReply, sizeof(validReply));
+    badRcode[5] = 0x82;
+    assert(![NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:badRcode length:sizeof(badRcode)]
+                                     expectedTxID:0x5247]);
+    // Zero answers and zero authority records
+    uint8_t emptyAns[sizeof(validReply)];
+    memcpy(emptyAns, validReply, sizeof(validReply));
+    emptyAns[9] = 0x00;
+    assert(![NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:emptyAns length:sizeof(emptyAns)]
+                                     expectedTxID:0x5247]);
+    // Truncated packet
+    assert(![NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:validReply length:10]
+                                     expectedTxID:0x5247]);
+    // HTTP captive portal response pretending to answer on port 53
+    const char *httpJunk = "HTTP/1.1 200 ok\r\n";
+    assert(![NetworkHelper isValidDNSOverTCPReply:[NSData dataWithBytes:httpJunk length:strlen(httpJunk)]
+                                     expectedTxID:0x5247]);
+
+    // primaryPhysicalInterfaceName never returns a virtual TUN interface
+    NSString *primary = [NetworkHelper primaryPhysicalInterfaceName];
+    if (primary.length > 0) {
+        assert(![NetworkHelper isVirtualOrIgnoredInterface:primary]);
+    }
 }
 
 static void testPasswordAndPathSafety(void) {

@@ -39,6 +39,7 @@ trap '/bin/rm -f "$TEST_BIN"' EXIT
   -fobjc-arc \
   -Wall -Wextra -Werror=implicit-function-declaration \
   -framework Foundation \
+  -framework Security \
   -framework SystemConfiguration \
   -o "$TEST_BIN"
 "$TEST_BIN"

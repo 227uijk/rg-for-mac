@@ -18,6 +18,7 @@
 @property(nonatomic, strong) NSMenu *mainMenu;
 @property(nonatomic, strong) NSMenuItem *statusItemText;
 @property(nonatomic, strong) NSMenuItem *ifaceItemText;
+@property(nonatomic, strong) NSMenuItem *primaryHintItem;
 @property(nonatomic, strong) NSMenu *ifaceSubmenu;
 @property(nonatomic, strong) NSMenuItem *startItem;
 @property(nonatomic, strong) NSMenuItem *stopItem;
@@ -31,8 +32,15 @@
 @property(nonatomic, copy) NSString *lastStartError;
 @property(nonatomic, copy) NSString *lastLoggedStatus;
 @property(nonatomic, copy) NSString *activeInterfaceName;
+@property(nonatomic, copy) NSString *cachedPrimaryPhysicalInterface;
 @property(nonatomic, strong) NSArray<NetworkInterfaceInfo *> *cachedInterfaces;
 @property(nonatomic, assign) BOOL userWantsConnected;
+@property(nonatomic, assign) BOOL waitingForWiredLink;
+@property(nonatomic, assign) BOOL linkResumePending;
+@property(nonatomic, assign) NSUInteger linkResumeGeneration;
+@property(nonatomic, assign) BOOL wasLinkDownWhileRunning;
+@property(nonatomic, assign) NSUInteger replugGeneration;
+@property(nonatomic, assign) NSUInteger networkChangeGeneration;
 @property(nonatomic, assign) BOOL wasRunningLastTick;
 @property(nonatomic, assign) BOOL interfaceCacheValid;
 @property(nonatomic, assign) NSInteger ticksSinceInterfaceScan;
@@ -54,7 +62,7 @@
 
 - (void)stopAuthThenQuit:(BOOL)quitAfterStop force:(BOOL)force;
 - (void)startAuthWithNetworkRepair:(BOOL)repairNetwork allowInPlace:(BOOL)allowInPlace;
-- (void)systemNetworkChanged;
+- (void)systemNetworkChangedWithKeys:(nullable NSArray<NSString *> *)changedKeys;
 @end
 
 @implementation AppDelegate
@@ -221,6 +229,8 @@
     self.ifaceItemText = [[NSMenuItem alloc] initWithTitle:@"网卡：检测中" action:nil keyEquivalent:@""];
     self.ifaceSubmenu = [[NSMenu alloc] initWithTitle:@"选择网卡"];
     self.ifaceItemText.submenu = self.ifaceSubmenu;
+    self.primaryHintItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    self.primaryHintItem.hidden = YES;
 
     self.startItem = [[NSMenuItem alloc] initWithTitle:@"启动认证" action:@selector(startAuth) keyEquivalent:@"s"];
     self.stopItem = [[NSMenuItem alloc] initWithTitle:@"停止认证" action:@selector(stopAuth) keyEquivalent:@"x"];
@@ -238,6 +248,7 @@
 
     [menu addItem:self.statusItemText];
     [menu addItem:self.ifaceItemText];
+    [menu addItem:self.primaryHintItem];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItem:self.startItem];
     [menu addItem:self.stopItem];
@@ -343,6 +354,7 @@
         NetworkInterfaceInfo *best = [NetworkHelper bestEthernetInterfaceFromList:all
                                                                         preferred:[self savedInterfacePreference]];
         self.activeInterfaceName = best.bsdName;
+        self.cachedPrimaryPhysicalInterface = [NetworkHelper primaryPhysicalInterfaceName];
         self.interfaceCacheValid = YES;
         self.ticksSinceInterfaceScan = 0;
         [self rebuildInterfaceSubmenu];
@@ -352,9 +364,10 @@
 
 #pragma mark - System Observers
 
-static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArrayRef changedKeys, void *info) {
+static void DynamicStoreChanged(__unused SCDynamicStoreRef store, CFArrayRef changedKeys, void *info) {
     AppDelegate *delegate = (__bridge AppDelegate *)info;
-    [delegate systemNetworkChanged];
+    NSArray<NSString *> *keys = (__bridge NSArray<NSString *> *)changedKeys;
+    [delegate systemNetworkChangedWithKeys:keys];
 }
 
 - (void)observeSystemChanges {
@@ -376,7 +389,7 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     if (!store) {
         return;
     }
-    NSArray *keys = @[@"State:/Network/Interface"];
+    NSArray *keys = @[@"State:/Network/Interface", @"State:/Network/Global/IPv4"];
     NSArray *patterns = @[@"State:/Network/Interface/[^/]+/Link", @"State:/Network/Interface/[^/]+/IPv4"];
     SCDynamicStoreSetNotificationKeys(store, (__bridge CFArrayRef)keys, (__bridge CFArrayRef)patterns);
     CFRunLoopSourceRef source = SCDynamicStoreCreateRunLoopSource(NULL, store, 0);
@@ -387,9 +400,20 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     self.dynamicStore = store;
 }
 
-- (void)systemNetworkChanged {
-    self.interfaceCacheValid = NO;
-    [self updateStatus];
+- (void)systemNetworkChangedWithKeys:(nullable NSArray<NSString *> *)changedKeys {
+    // Ignore pure virtual interface churn (utun*, awdl*, llw*, etc.) from proxy TUN toggles.
+    if (![NetworkHelper dynamicStoreKeysContainPhysicalChange:changedKeys]) {
+        return;
+    }
+    NSUInteger gen = ++self.networkChangeGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kNetworkChangeDebounce * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gen != self.networkChangeGeneration) {
+            return;
+        }
+        self.interfaceCacheValid = NO;
+        [self updateStatus];
+    });
 }
 
 - (void)systemWillSleep:(__unused NSNotification *)notification {
@@ -400,6 +424,11 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     self.asleep = NO;
     self.lastWakeUptime = RGMonotonicNow();
     self.interfaceCacheValid = NO;
+    self.autoRepairUsed = NO;
+    if (self.networkVerified) {
+        // Re-verify immediately after wake in case the campus switch dropped our session while asleep.
+        self.ticksSinceProbe = kVerifiedProbeTicks;
+    }
     [self updateStatus];
     if (self.reconnectOnWake) {
         self.reconnectOnWake = NO;
@@ -414,6 +443,13 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
             return;
         }
         self.interfaceCacheValid = NO;
+        NSString *iface = [self effectiveInterfaceName];
+        BOOL linkUp = iface.length > 0 && [NetworkHelper isInterfaceActive:iface];
+        if (!linkUp) {
+            [self enterWaitingForWiredLinkWithReason:@"唤醒后未检测到有线连接，进入待命状态（插入网线后自动重连）"];
+            return;
+        }
+        self.waitingForWiredLink = NO;
         [self startAuthWithNetworkRepair:YES];
     });
 }
@@ -486,12 +522,14 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     BOOL isRunningNow = pid > 0;
     BOOL isOnlineNow = isRunningNow && [self onlineMarkerPresent];
 
+    BOOL wasRunning = self.wasRunningLastTick;
+    self.wasRunningLastTick = isRunningNow;
+
     // `starting` is cleared only by the start completion handler. During a
     // repair the *old* minieap is still alive while the admin prompt is up;
     // clearing it here on seeing that process let the moment the script killed
     // it look like an unexpected exit ("多次重试后已退出" + auto-connect off).
-    [self handlePossibleUnexpectedExitWithRunning:isRunningNow];
-    self.wasRunningLastTick = isRunningNow;
+    [self handlePossibleUnexpectedExitWithRunning:isRunningNow wasRunning:wasRunning];
 
     if (++self.ticksSinceInterfaceScan >= kInterfaceRescanTicks) {
         self.interfaceCacheValid = NO;
@@ -500,7 +538,8 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     NSString *ip = iface ? [NetworkHelper getIPv4AddressForInterface:iface] : nil;
     // minieap has no way to notice a pulled cable once it is authenticated, so
     // its online marker would keep saying "已连接" with the cable out.
-    BOOL linkDown = iface && ![NetworkHelper isInterfaceActive:iface];
+    BOOL linkUp = iface.length > 0 && [NetworkHelper isInterfaceActive:iface];
+    BOOL linkDown = iface.length > 0 && !linkUp;
     BOOL isAuto = [[self savedInterfacePreference] isEqualToString:@"auto"];
     NSString *ifaceSuffix = ip ? [NSString stringWithFormat:@" (%@)", ip] : @"";
     NSString *modeTag = isAuto ? @"" : @" [手动]";
@@ -509,25 +548,55 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     if (self.starting) {
         // At login the password prompt is easy to miss behind other windows;
         // say what we are actually waiting for instead of a vague "starting".
+        self.primaryHintItem.hidden = YES;
         [self setStatusText:self.awaitingAuthorization
             ? @"状态：等待管理员授权（请在系统密码框里确认）"
             : @"状态：正在启动认证…"];
         self.statusItem.button.title = @"RG…";
         self.startItem.enabled = NO;
+        self.stopItem.title = @"停止认证";
         self.stopItem.enabled = YES;
         return;
     }
     if (self.stopping) {
+        self.primaryHintItem.hidden = YES;
         [self setStatusText:self.awaitingAuthorization
             ? @"状态：等待管理员授权以停止认证"
             : @"状态：正在停止认证…"];
         self.statusItem.button.title = @"RG…";
         self.startItem.enabled = NO;
+        self.stopItem.title = @"停止认证";
         self.stopItem.enabled = NO;
         return;
     }
 
-    [self trackConnectivityOnline:(isOnlineNow && !linkDown) interface:iface ip:ip];
+    if (isRunningNow) {
+        self.waitingForWiredLink = NO;
+        if (linkDown) {
+            self.wasLinkDownWhileRunning = YES;
+        } else if (linkUp && self.wasLinkDownWhileRunning) {
+            self.wasLinkDownWhileRunning = NO;
+            self.autoRepairUsed = NO;
+            [self scheduleReauthCheckAfterCableReplug];
+        }
+    } else {
+        self.wasLinkDownWhileRunning = NO;
+        if (self.waitingForWiredLink && self.userWantsConnected && linkUp && !self.asleep) {
+            [self scheduleAutoResumeFromWiredLink];
+        }
+    }
+
+    [self trackConnectivityOnline:(isOnlineNow && linkUp) interface:iface ip:ip];
+
+    NSString *primaryPhys = self.cachedPrimaryPhysicalInterface;
+    if (isOnlineNow && self.networkVerified && iface.length > 0
+        && primaryPhys.length > 0 && ![primaryPhys isEqualToString:iface]) {
+        self.primaryHintItem.title = [NSString stringWithFormat:
+            @"提示：当前主出口为 %@（网络顺序中将有线拖到顶部可优先走有线）", primaryPhys];
+        self.primaryHintItem.hidden = NO;
+    } else {
+        self.primaryHintItem.hidden = YES;
+    }
 
     if (isRunningNow && linkDown) {
         [self setStatusText:@"状态：网线未连接"];
@@ -540,12 +609,91 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
         [self setStatusText:overdue ? @"状态：已认证但无法上网（可试“修复网络并重连”）"
                                     : @"状态：已认证，正在等待网络就绪…"];
         self.statusItem.button.title = overdue ? @"RG!" : @"RG…";
+    } else if (!isRunningNow && self.waitingForWiredLink) {
+        [self setStatusText:@"状态：等待网线接入（插入后自动认证）"];
+        self.statusItem.button.title = @"RG";
     } else {
         [self setStatusText:isRunningNow ? @"状态：正在认证中…" : @"状态：未连接"];
         self.statusItem.button.title = isRunningNow ? @"RG…" : @"RG";
     }
     self.startItem.enabled = !isRunningNow;
-    self.stopItem.enabled = isRunningNow;
+    if (!isRunningNow && self.waitingForWiredLink) {
+        self.stopItem.title = @"取消自动重连";
+        self.stopItem.enabled = YES;
+    } else {
+        self.stopItem.title = @"停止认证";
+        self.stopItem.enabled = isRunningNow;
+    }
+}
+
+- (void)enterWaitingForWiredLinkWithReason:(NSString *)reason updateUI:(BOOL)updateUI {
+    self.waitingForWiredLink = YES;
+    self.linkResumePending = NO;
+    self.linkResumeGeneration++;
+    [self resetConnectivityTracking];
+    if (reason.length > 0) {
+        [self appendAppLog:reason];
+    }
+    if (updateUI) {
+        [self updateStatus];
+    }
+}
+
+- (void)enterWaitingForWiredLinkWithReason:(NSString *)reason {
+    [self enterWaitingForWiredLinkWithReason:reason updateUI:YES];
+}
+
+- (void)scheduleAutoResumeFromWiredLink {
+    if (self.linkResumePending) {
+        return;
+    }
+    self.linkResumePending = YES;
+    NSUInteger gen = ++self.linkResumeGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLinkSettleDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        self.linkResumePending = NO;
+        if (gen != self.linkResumeGeneration) {
+            return;
+        }
+        if (!self.waitingForWiredLink || !self.userWantsConnected
+            || self.starting || self.stopping || self.asleep || [self miniEAPRunning]) {
+            return;
+        }
+        self.interfaceCacheValid = NO;
+        NSString *iface = [self effectiveInterfaceName];
+        BOOL linkUp = iface.length > 0 && [NetworkHelper isInterfaceActive:iface];
+        if (!linkUp) {
+            return;
+        }
+        self.waitingForWiredLink = NO;
+        self.autoRepairUsed = NO;
+        [self appendAppLog:[NSString stringWithFormat:@"检测到有线网卡 %@ 已接入，自动开始认证", iface]];
+        [self startAuthWithNetworkRepair:NO];
+    });
+}
+
+// Pulling and replugging just the RJ45 cable leaves minieap alive with its old
+// .online marker even though the Ruijie switch immediately closes the port.
+// Re-check quickly after replug and trigger prompt-free .reauth if still offline.
+- (void)scheduleReauthCheckAfterCableReplug {
+    NSUInteger gen = ++self.replugGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLinkSettleDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gen != self.replugGeneration) {
+            return;
+        }
+        if (!self.userWantsConnected || self.starting || self.stopping || self.asleep
+            || ![self miniEAPRunning] || ![self onlineMarkerPresent] || self.networkVerified) {
+            return;
+        }
+        self.interfaceCacheValid = NO;
+        NSString *iface = [self effectiveInterfaceName];
+        if (!iface.length || ![NetworkHelper isInterfaceActive:iface]) {
+            return;
+        }
+        [self appendAppLog:[NSString stringWithFormat:@"检测到网线重新接入（%@），立即触发免弹窗重新认证", iface]];
+        [self requestInPlaceReauthWithDHCP:NO];
+    });
 }
 
 - (void)resetConnectivityTracking {
@@ -575,7 +723,7 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     if (!hasAddress) {
         [self markNetworkUnverified];
     } else if (!self.probeInFlight
-               && (!self.networkVerified || ++self.ticksSinceProbe >= kVerifiedProbeTicks)) {
+               && (!self.networkVerified || self.probeFailures > 0 || ++self.ticksSinceProbe >= kVerifiedProbeTicks)) {
         self.ticksSinceProbe = 0;
         self.probeInFlight = YES;
         NSUInteger generation = self.probeGeneration;
@@ -642,8 +790,8 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
 // Relaunching from here would cost another administrator prompt each time, so
 // tell the user instead - except right after wake, when they are at the machine
 // anyway and the exit was most likely the sleep itself.
-- (void)handlePossibleUnexpectedExitWithRunning:(BOOL)isRunningNow {
-    BOOL diedOnItsOwn = self.wasRunningLastTick && !isRunningNow
+- (void)handlePossibleUnexpectedExitWithRunning:(BOOL)isRunningNow wasRunning:(BOOL)wasRunning {
+    BOOL diedOnItsOwn = wasRunning && !isRunningNow
         && !self.starting && !self.stopping;
     if (!diedOnItsOwn || !self.userWantsConnected) {
         return;
@@ -660,6 +808,20 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
         [self scheduleWakeReconnect];
         return;
     }
+
+    // If the running Ethernet interface disappeared or lost link (e.g. USB
+    // adapter/dock unplugged), wait silently for replug instead of blaming
+    // credentials or disabling auto-reconnect.
+    self.interfaceCacheValid = NO;
+    NSString *runningIface = [[NSUserDefaults standardUserDefaults] stringForKey:PrefRunningInterface];
+    NSString *checkIface = runningIface.length > 0 ? runningIface : [self effectiveInterfaceName];
+    BOOL runningLinkUp = checkIface.length > 0 && [NetworkHelper isInterfaceActive:checkIface];
+    if (!runningLinkUp) {
+        [self enterWaitingForWiredLinkWithReason:@"有线网卡或网线已断开，认证进程已停止并进入待命状态（重新接入后自动重连）"
+                                        updateUI:NO];
+        return;
+    }
+
     self.userWantsConnected = NO;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self showMessage:[self messageWithLoggedProblem:@"认证进程多次重试后已退出，请检查网线和账号密码，然后手动点“启动认证”。"]];
@@ -749,30 +911,22 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
 - (void)autoStartIfNeeded {
     if ([self miniEAPRunning]) {
         self.userWantsConnected = YES;
+        self.waitingForWiredLink = NO;
         [self updateStatus];
         return;
     }
     self.userWantsConnected = YES;
-    [self autoStartWhenLinkReady:kAutoStartLinkWaitAttempts];
-}
-
-// Right after login the adapter may not exist yet, or has no link: starting
-// then would pick the wrong interface or pop "未检测到任何以太网接口". Wait a
-// little for a cabled interface; start anyway once the wait runs out.
-- (void)autoStartWhenLinkReady:(NSInteger)attemptsLeft {
-    if (!self.userWantsConnected || self.starting || self.stopping || [self miniEAPRunning]) {
-        return;
-    }
     [self refreshInterfaceList];
     NSString *iface = [self effectiveInterfaceName];
     BOOL linkUp = iface.length > 0 && [NetworkHelper isInterfaceActive:iface];
-    if (!linkUp && attemptsLeft > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAutoStartLinkWaitInterval * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self autoStartWhenLinkReady:attemptsLeft - 1];
-        });
-        return;
+    if (linkUp) {
+        [self startAuthWithNetworkRepair:NO];
+    } else {
+        // Away from the dorm or USB dock still enumerating after login: stay
+        // silent without popping an error or admin prompt, and auto-start as
+        // soon as an Ethernet link comes up.
+        [self enterWaitingForWiredLinkWithReason:@"启动时未检测到已插线的有线网卡，进入待命状态（插入网线后自动认证）"];
     }
-    [self startAuthWithNetworkRepair:NO];
 }
 
 - (void)repairAndReconnect {
@@ -785,24 +939,27 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
 }
 
 // While minieap is already running on the right interface, ask it via
-// "<pidfile>.reauth" to log off and re-authenticate in place without popping an
-// administrator prompt. Falls back to the admin restart if minieap doesn't react.
-- (BOOL)requestInPlaceReauth {
+// "<pidfile>.reauth" or "<pidfile>.reauth-dhcp" to log off and re-authenticate
+// in place without popping an administrator prompt. Falls back to the admin
+// restart if minieap doesn't react.
+- (BOOL)requestInPlaceReauthWithDHCP:(BOOL)renewDHCP {
     NSString *runningIface = [[NSUserDefaults standardUserDefaults] stringForKey:PrefRunningInterface];
     self.interfaceCacheValid = NO;
     NSString *currentIface = [self effectiveInterfaceName];
-    NSString *reqPath = [self requestFileWithSuffix:ReauthRequestSuffix];
+    NSString *suffix = renewDHCP ? ReauthDHCPRequestSuffix : ReauthRequestSuffix;
+    NSString *reqPath = [self requestFileWithSuffix:suffix];
     if (!runningIface.length || ![runningIface isEqualToString:currentIface]
         || ![self miniEAPRunning] || ![AdminRunner writeControlRequestAtPath:reqPath]) {
         return NO;
     }
-    [self appendAppLog:[NSString stringWithFormat:@"向运行中的 minieap 发送免弹窗重认证请求（网卡 %@）", currentIface]];
+    [self appendAppLog:[NSString stringWithFormat:@"向运行中的 minieap 发送免弹窗%@请求（网卡 %@）",
+                        renewDHCP ? @"修复重认证（含刷新 DHCP）" : @"重认证", currentIface]];
     [self markStartingWithAuthorization:NO];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL taken = [AdminRunner waitForFileRemovalAtPath:reqPath timeout:kReauthRequestTimeout];
         if (!taken) {
-            // An older minieap that does not poll for requests
-            [self removeRequestFileWithSuffix:ReauthRequestSuffix];
+            // An older minieap that does not poll for this request suffix
+            [self removeRequestFileWithSuffix:suffix];
         }
         BOOL running = [self miniEAPRunning];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -831,12 +988,15 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
         return;
     }
     self.userWantsConnected = YES;
+    self.waitingForWiredLink = NO;
+    self.linkResumePending = NO;
+    self.linkResumeGeneration++;
     pid_t oldPid = [self miniEAPProcessID];
     if (!repairNetwork && oldPid > 0) {
         [self updateStatus];
         return;
     }
-    if (repairNetwork && allowInPlace && [self requestInPlaceReauth]) {
+    if (repairNetwork && allowInPlace && [self requestInPlaceReauthWithDHCP:YES]) {
         return;
     }
     if (![self minieapPath].length) {
@@ -865,7 +1025,9 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
 
     NSDictionary<NSString *, NSString *> *credentials = [self credentialsOrPrompt];
     if (!credentials) {
+        self.userWantsConnected = NO;
         [self showMessage:@"没有保存校园网账号密码，未启动认证。"];
+        [self updateStatus];
         return;
     }
 
@@ -967,6 +1129,10 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     }
     if (!force && ![self miniEAPRunning]) {
         self.userWantsConnected = NO;
+        self.waitingForWiredLink = NO;
+        self.linkResumePending = NO;
+        self.linkResumeGeneration++;
+        self.wasLinkDownWhileRunning = NO;
         if (quitAfterStop) {
             self.terminatingAfterStop = YES;
             [NSApp terminate:nil];
@@ -978,6 +1144,10 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
 
     BOOL previousWant = self.userWantsConnected;
     self.userWantsConnected = NO;
+    self.waitingForWiredLink = NO;
+    self.linkResumePending = NO;
+    self.linkResumeGeneration++;
+    self.wasLinkDownWhileRunning = NO;
     self.stopping = YES;
     self.awaitingAuthorization = NO;
     [self updateStatus];
@@ -1185,19 +1355,22 @@ static void DynamicStoreChanged(__unused SCDynamicStoreRef store, __unused CFArr
     NSString *quotedIface = [AdminRunner shellQuote:iface];
     NSString *networkRepairPrefix = repairNetwork ? [NSString stringWithFormat:
         @"/usr/sbin/ipconfig set %@ DHCP >/dev/null 2>&1 || true\n"
-         "/bin/sleep 0.3\n",
+         "/bin/sleep 0.3\n"
+         "export MINIEAP_FORCE_DHCP=1\n",
         quotedIface
     ] : @"";
     NSString *passwordFile = [AdminRunner shellQuote:[self passwordFile]];
-    // Run by minieap (root) right at EAP-Success. The switch can take a moment
-    // to actually open the port, and a DISCOVER sent into that gap makes macOS
-    // back off for a long time (or settle on 169.254.x.x) - "connected" with no
-    // address. So renew a beat later in the background, and once more if no
-    // real lease showed up.
+    // Run by minieap (root) right after 1st EAP-Success. Only renew DHCP when
+    // the interface has no usable lease (empty or 169.254.x.x) or when an
+    // explicit repair set MINIEAP_FORCE_DHCP=1 — avoiding pointless route flaps
+    // that drop active Clash/Mihomo proxy connections when the lease is valid.
     NSString *dhcpScript = [NSString stringWithFormat:
-        @"(/bin/sleep 1;/usr/sbin/ipconfig set %@ DHCP;/bin/sleep 8;"
-         "case $(/usr/sbin/ipconfig getifaddr %@) in ''|169.254.*)/usr/sbin/ipconfig set %@ DHCP;;esac)>/dev/null 2>&1 &",
-        quotedIface, quotedIface, quotedIface];
+        @"(/bin/sleep 1;ip=$(/usr/sbin/ipconfig getifaddr %@ 2>/dev/null||true);"
+         "if [ \"${MINIEAP_FORCE_DHCP:-0}\" = \"1\" ]||[ -z \"$ip\" ]||[ \"${ip#169.254.}\" != \"$ip\" ];then "
+         "/usr/sbin/ipconfig set %@ DHCP;fi;/bin/sleep 8;"
+         "ip=$(/usr/sbin/ipconfig getifaddr %@ 2>/dev/null||true);"
+         "case \"$ip\" in ''|169.254.*)/usr/sbin/ipconfig set %@ DHCP;;esac)>/dev/null 2>&1 &",
+        quotedIface, quotedIface, quotedIface, quotedIface];
 
     // 启动前先无条件清理旧进程，防止冲突
     return [NSString stringWithFormat:

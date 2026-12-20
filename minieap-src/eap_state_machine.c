@@ -63,6 +63,8 @@ static const uint8_t ETH_P_PAE_BYTES[2] = {0x88, 0x8e};
 #define PRIV (&g_priv) // I like pointers!
 
 static void disable_state_watchdog(void);
+static int g_defer_online = 0;
+static int g_force_dhcp_next = 0;
 
 static void eap_state_machine_reset(void) {
     disable_state_watchdog();
@@ -71,6 +73,7 @@ static void eap_state_machine_reset(void) {
     PRIV->state = EAP_STATE_UNKNOWN; // If called by a transition func, this won't take effect
     PRIV->auth_round = 1;
     PRIV->fail_count = 0;
+    g_defer_online = 0;
     memmove(PRIV->server_mac, BCAST_ADDR, sizeof(BCAST_ADDR));
 }
 
@@ -82,6 +85,8 @@ RESULT eap_state_machine_init(void) {
     obtain_iface_mac(buf, PRIV->local_mac);
 
     eap_state_machine_reset();
+    const char* force_dhcp = getenv("MINIEAP_FORCE_DHCP");
+    g_force_dhcp_next = (force_dhcp != NULL && force_dhcp[0] == '1');
 
     PRIV->packet_builder = packet_builder_get();
 
@@ -212,6 +217,7 @@ static int g_ever_sent_start = 0;
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_stop_from_control_file = 0;
 static volatile sig_atomic_t g_reauth_requested = 0;
+static volatile sig_atomic_t g_reauth_dhcp_requested = 0;
 static volatile sig_atomic_t g_restart_requested = 0;
 static volatile sig_atomic_t g_watchdog_requested = 0;
 static void (*volatile g_pending_cb)(void*) = NULL;
@@ -237,10 +243,26 @@ void eap_state_machine_request_reauth(void) {
     wake_capture_loop();
 }
 
+void eap_state_machine_request_reauth_dhcp(void) {
+    g_reauth_dhcp_requested = 1;
+    g_reauth_requested = 1;
+    wake_capture_loop();
+}
+
 void eap_state_machine_post_callback(void (*cb)(void*), void* arg) {
     g_pending_cb_arg = arg;
     g_pending_cb = cb;
     wake_capture_loop();
+}
+
+void eap_state_machine_defer_online(void) {
+    g_defer_online = 1;
+}
+
+int eap_state_machine_consume_force_dhcp(void) {
+    int v = g_force_dhcp_next;
+    g_force_dhcp_next = 0;
+    return v;
 }
 
 /*
@@ -282,6 +304,12 @@ static RESULT state_mach_process_success(ETH_EAP_FRAME* frame) {
     g_retry_alarm_id = 0;
     g_reauth_pending = 0; // A Success that lands inside the re-auth delay finishes it
     if (PRIV->auth_round == _cfg->auth_round) {
+        if (g_defer_online) {
+            g_defer_online = 0;
+            PR_INFO("首次认证成功，等待二次认证完成");
+            eap_state_machine_reset();
+            return SUCCESS;
+        }
         PR_INFO("认证成功");
         pid_lock_mark_online(); // Let outside supervisors know we are truly online now
         eap_state_machine_reset(); // Prepare for further use (e.g. re-auth after offline)
@@ -313,17 +341,24 @@ static void perform_restart_auth(void) {
     switch_to_state(EAP_STATE_START_SENT, NULL);
 }
 
-static void perform_reauth(void) {
+static void perform_reauth(int renew_dhcp) {
     if (PRIV->packet_builder == NULL) {
         return;
     }
-    PR_INFO("收到重新认证请求，正在下线并重新认证");
+    PR_INFO(renew_dhcp ? "收到修复重认证请求，正在下线、重新认证并刷新 DHCP"
+                       : "收到重新认证请求，正在下线并重新认证");
     pid_lock_clear_online();
     disable_state_watchdog();
     unschedule_alarm(g_retry_alarm_id);
     g_retry_alarm_id = 0;
     g_restart_requested = 0;
     g_watchdog_requested = 0;
+    g_pending_cb = NULL;
+    g_pending_cb_arg = NULL;
+    g_defer_online = 0;
+    if (renew_dhcp) {
+        g_force_dhcp_next = 1;
+    }
     if (g_ever_sent_start) {
         state_mach_send_eapol_simple(EAPOL_LOGOFF);
     }
@@ -512,8 +547,10 @@ static RESULT trans_to_preparing(ETH_EAP_FRAME* frame) {
         }
         int handled = 0;
         if (g_reauth_requested) {
+            int renew_dhcp = g_reauth_dhcp_requested ? 1 : 0;
+            g_reauth_dhcp_requested = 0;
             g_reauth_requested = 0;
-            perform_reauth();
+            perform_reauth(renew_dhcp);
             handled = 1;
         }
         if (g_restart_requested) {

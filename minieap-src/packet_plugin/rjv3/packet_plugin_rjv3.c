@@ -7,6 +7,7 @@
 #include "packet_plugin_rjv3_prop.h"
 #include "packet_plugin_rjv3_keepalive.h"
 #include "packet_plugin_rjv3.h"
+#include "eap_state_machine.h"
 #include "sched_alarm.h"
 #include "config.h"
 #include "conf_parser.h"
@@ -20,6 +21,7 @@
 #define PRIV ((rjv3_priv*)(this->priv))
 
 void rjv3_destroy(struct _packet_plugin* this) {
+    rjv3_cancel_secondary_auth(this);
     rjv3_keepalive_reset();
     chk_free((void**)&PRIV->service_name);
     chk_free((void**)&PRIV->ver_str);
@@ -35,9 +37,11 @@ void rjv3_destroy(struct _packet_plugin* this) {
 }
 
 static void rjv3_reset_state(PACKET_PLUGIN* this) {
+    rjv3_cancel_secondary_auth(this);
     PRIV->dhcp_count = 0;
     PRIV->succ_count = 0;
     PRIV->last_recv_packet = NULL;
+    free_frame(&PRIV->duplicated_packet);
     rjv3_keepalive_reset();
 }
 
@@ -244,10 +248,15 @@ static RESULT rjv3_process_success(struct _packet_plugin* this, ETH_EAP_FRAME* f
                 free_frame(&PRIV->duplicated_packet);
             }
             PRIV->duplicated_packet = frame_duplicate(frame);
-            system(PRIV->dhcp_script);
+            int force_dhcp = eap_state_machine_consume_force_dhcp();
+            rjv3_run_dhcp_script(this, force_dhcp);
 
-            /* Try right after the script ends */
-            rjv3_start_secondary_auth(this);
+            /* Defer .online until the 2nd auth succeeds and launch the 2nd auth
+             * via a short alarm after switch_to_state(EAP_STATE_SUCCESS) finishes,
+             * so the outer transition cannot clobber START_SENT or its watchdog.
+             */
+            eap_state_machine_defer_online();
+            rjv3_schedule_secondary_auth(this, force_dhcp ? 3 : 2);
 
             /* Do not try to parse the server messages in this packet.
              * It's meaningless and spamming.
@@ -263,7 +272,8 @@ static RESULT rjv3_process_success(struct _packet_plugin* this, ETH_EAP_FRAME* f
          * first success since start or the last failure so a server-initiated
          * re-auth of an active session does not tear down a working lease.
          */
-        system(PRIV->dhcp_script);
+        int force_dhcp = eap_state_machine_consume_force_dhcp();
+        rjv3_run_dhcp_script(this, force_dhcp);
     }
 
     if (IS_FAIL(rjv3_process_result_prop(frame))) {

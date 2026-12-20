@@ -211,7 +211,9 @@ static void poll_control_requests(void* unused) {
         eap_state_machine_request_stop(1);
         return; // No need to keep polling
     }
-    if (pid_lock_take_request(PID_LOCK_REQUEST_REAUTH)) {
+    if (pid_lock_take_request(PID_LOCK_REQUEST_REAUTH_DHCP)) {
+        eap_state_machine_request_reauth_dhcp();
+    } else if (pid_lock_take_request(PID_LOCK_REQUEST_REAUTH)) {
         eap_state_machine_request_reauth();
     }
     schedule_alarm(1, poll_control_requests, NULL);
@@ -284,6 +286,7 @@ int main(int argc, char* argv[]) {
     // only after daemonizing: pending alarm() timers do not survive fork().
     pid_lock_take_request(PID_LOCK_REQUEST_STOP);
     pid_lock_take_request(PID_LOCK_REQUEST_REAUTH);
+    pid_lock_take_request(PID_LOCK_REQUEST_REAUTH_DHCP);
     schedule_alarm(1, poll_control_requests, NULL);
 
     switch_to_state(EAP_STATE_PREPARING, NULL);

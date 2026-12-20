@@ -24,6 +24,7 @@ static NSString * const PrefRunningInterface = @"running-interface";
 // needs no administrator prompt because the directory belongs to this user.
 static NSString * const StopRequestSuffix = @".stop";
 static NSString * const ReauthRequestSuffix = @".reauth";
+static NSString * const ReauthDHCPRequestSuffix = @".reauth-dhcp";
 static const NSTimeInterval kStopRequestTimeout = 4.0;
 static const NSTimeInterval kReauthRequestTimeout = 3.0;
 
@@ -53,10 +54,12 @@ static const NSTimeInterval kOnlineVerifyGrace = 30.0;
 static const NSInteger kVerifiedProbeTicks = 10;
 static const NSInteger kProbeFailuresBeforeOffline = 3;
 
-// At login a USB/Thunderbolt adapter may not be enumerated or have link yet;
-// starting on whatever interface happens to exist then authenticates nothing.
-static const NSInteger kAutoStartLinkWaitAttempts = 10;
-static const NSTimeInterval kAutoStartLinkWaitInterval = 2.0;
+// Settle delay after an Ethernet link comes up (or cable is replugged) so the
+// driver and switch port finish negotiating before we start/re-check auth.
+static const NSTimeInterval kLinkSettleDelay = 2.0;
+
+// Coalesce bursts of SCDynamicStore notifications (e.g. toggling proxy TUN).
+static const NSTimeInterval kNetworkChangeDebounce = 0.25;
 
 // Long enough for someone who walked away from the admin prompt; killing
 // osascript does not take the prompt down, so a short limit just left a
